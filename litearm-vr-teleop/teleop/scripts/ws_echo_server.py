@@ -269,6 +269,7 @@ class TeleopBridge:
         self._last_pose = {}
         self._tracking_missing = {"left": False, "right": False}
         self._homing_started = {"left": False, "right": False}
+        self._homing_by_bridge = {"left": False, "right": False}
         self._warned_missing_limits = set()
         self._last_timestamp = None
         self._timestamp_origin = None
@@ -287,6 +288,7 @@ class TeleopBridge:
                        or self._homing_started[side])
         self._starting[side] = None
         self._homing_started[side] = False
+        self._homing_by_bridge[side] = False
         newly_blocked = not self._blocked[side]
         homing = getattr(arm, "is_homing", lambda: False)()
         if homing or (newly_blocked and (arm._active or arm._hold_reason != reason)):
@@ -410,6 +412,10 @@ class TeleopBridge:
                     self._sim.start_homing(side, now)
                 elif hasattr(arm, "start_homing"):
                     arm.start_homing(now)
+                # 本桥发起的回零在按下这一刻已确认过新鲜反馈；回零期间的单拍
+                # 反馈超时不应把它打断（否则要按两下），仅在一直拿不到反馈时由
+                # 主循环的超时保护兜底。
+                self._homing_by_bridge[side] = True
                 self._engaged[side] = False
                 self._blocked[side] = False
                 self._starting[side] = None
@@ -528,7 +534,11 @@ class TeleopBridge:
                             self.hold(side, str(error))
                 if self._engaged[side] and self._real.command_error(side):
                     self.hold(side, "实机命令失败: " + self._real.command_error(side))
-                if (self._engaged[side] or homing) and state is None:
+                # 回零期间不要因为单拍反馈超时就 hold 中止：回零的 q 帧会让服务端
+                # 状态回复变慢，一次超时就把刚启动的回零打断，表现为“按两下才回零”。
+                # 例外：GUI 等外部直接发起的回零没经过 A 键的新鲜反馈检查，仍需拦截。
+                if (self._engaged[side]
+                        or (homing and not self._homing_by_bridge[side])) and state is None:
                     self.hold(side, "实机关节反馈超时")
                     continue
                 elif state is not None:
@@ -542,6 +552,7 @@ class TeleopBridge:
                     self._homing_started[side] = self._real.start(side)
             else:
                 self._homing_started[side] = False
+                self._homing_by_bridge[side] = False
             if arm._active and self._tracking_missing[side]:
                 arm.suspend_tracking(now)
             elif arm._active or homing:
