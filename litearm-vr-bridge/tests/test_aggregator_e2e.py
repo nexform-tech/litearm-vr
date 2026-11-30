@@ -129,19 +129,22 @@ class AggregatorOnBridgeSessionTest(unittest.IsolatedAsyncioTestCase):
         try:
             loop = asyncio.get_running_loop()
             deadline = loop.time() + 12.0
-            while loop.time() < deadline and not (arms and grips):
-                await asyncio.sleep(0.1)
-            self.assertTrue(arms, "12s 内一帧 vr_arm 都没收到")
-            self.assertTrue(grips, "12s 内一帧 vr_grip 都没收到")
 
-            arm = arms[-1]
-            self.assertTrue(arm["connected"], arm)
+            def live(samples: list[dict]) -> bool:
+                return any(sample.get("connected") for sample in samples)
+
+            # 第一拍可能是"尚未轮询成功"的占位（connected=false）；等到真数据
+            while loop.time() < deadline and not (live(arms) and live(grips)):
+                await asyncio.sleep(0.1)
+            self.assertTrue(live(arms), "12s 内没有一帧 connected 的 vr_arm")
+            self.assertTrue(live(grips), "12s 内没有一帧 connected 的 vr_grip")
+
+            arm = next(sample for sample in reversed(arms) if sample.get("connected"))
             self.assertEqual(arm["state"], "holding")
             self.assertEqual(len(arm["q"]), 7)
             self.assertEqual(arm["device"], "armA")  # 没配串口，回退到臂身份
 
-            grip = grips[-1]
-            self.assertTrue(grip["connected"], grip)
+            grip = next(sample for sample in reversed(grips) if sample.get("connected"))
             self.assertAlmostEqual(grip["tau"], 0.2)
             self.assertAlmostEqual(grip["position_mm"], 12.0)
             self.assertEqual(grip["device"], "can0")  # 配置的 CAN 口
