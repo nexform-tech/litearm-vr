@@ -234,6 +234,19 @@ class ControlBridgeTest(unittest.TestCase):
         self.assertFalse(self.sim.arm.is_homing())
         self.assertEqual(self.real.commands, [])
 
+    def test_bridge_homing_survives_a_missing_feedback_frame(self):
+        self.feed()
+        self.tick()
+        self.bridge.handle_frame(frame(grip=True, a_button=True))
+        self.assertEqual(len(self.sim.homings), 1)
+
+        # A homing started from the A button already checked fresh feedback once;
+        # a single missing feedback frame must not abort it (the arm used to need
+        # a second press to get home).
+        self.real.state = None
+        self.tick()
+        self.assertTrue(self.sim.arm.is_homing())
+
     def test_release_sends_no_extra_joint_command_and_regrip_never_homes(self):
         self.feed()
         self.tick()
