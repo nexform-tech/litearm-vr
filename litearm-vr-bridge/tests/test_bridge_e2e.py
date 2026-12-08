@@ -498,6 +498,16 @@ class ConsoleActionTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(item["path"], str)
                 self.assertIn(item["kind"], ("by-id", "serial", "can"))
 
+    async def test_single_right_slot_arm_reports_side_right(self) -> None:
+        """单臂正装占 right 槽时，快照必须报 `arm.side="right"`（issue #26）。
+
+        上位机的负载卡和 3D 预览按这个字段选槽；缺席时它们会退回第一个空槽，
+        把右槽的臂画到左臂下面。
+        """
+        async with running_bridge(arm_side="right") as stack:
+            snap = await read_snapshot(stack.status, lambda s: True)
+            self.assertEqual(snap["arm"]["side"], "right")
+
     async def test_arms_set_persists_and_updates_the_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             manifest_path = Path(tmp) / "arms.json"
