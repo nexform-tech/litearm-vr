@@ -109,6 +109,34 @@ class ManifestTest(unittest.TestCase):
             manifest.prepare({"armB": "/dev/ttyACM0"}, {})
         self.assertIn("同一个口", str(ctx.exception))
 
+    def test_empty_ports_are_not_duplicates(self) -> None:
+        """两条都还没配口的臂不算"抢同一个口"—— 空值不是口。"""
+        from litearm_vr_bridge.manifest import ArmRecord
+
+        manifest = Manifest(
+            self.path,
+            {
+                "armA": ArmRecord("armA", "left", ""),
+                "armB": ArmRecord("armB", "right", ""),
+            },
+        )
+        changed, records = manifest.prepare({"armB": "/dev/ttyUSB1"}, {})
+        self.assertEqual(changed, ["armB"])
+        self.assertEqual(records["armB"].device, "/dev/ttyUSB1")
+
+    def test_view_reports_the_device_the_current_mode_uses(self) -> None:
+        """切了 follow.mode，回执里的 device 要跟命令行一致，不能报旧写法。"""
+        from litearm_vr_bridge.manifest import ArmRecord
+
+        manifest = Manifest(
+            self.path, {"armA": ArmRecord("armA", "left", "/dev/ttyUSB0", "can0")}
+        )
+        sdk_cfg = replace(self.cfg, follow_mode="sdk", follow_can="can0")
+        view = manifest.view(sdk_cfg)
+        self.assertEqual(view[0]["device"], "can0")
+        self.assertEqual(view[0]["gripper"], "can0")
+        self.assertEqual(view[0]["follow"], sdk_cfg.follow_endpoint)
+
     def test_save_and_reload_roundtrip(self) -> None:
         manifest = Manifest.load(self.cfg)
         _, records = manifest.prepare({"armA": "/dev/ttyUSB0"}, {"armA": "can7"})

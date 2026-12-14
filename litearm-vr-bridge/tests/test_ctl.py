@@ -25,7 +25,7 @@ from litearm_vr_bridge.bridge import Bridge
 from litearm_vr_bridge.config import Config, ProcessSpec
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from helpers import FakeFollowServer, free_port  # noqa: E402
+from helpers import FakeFollowServer, free_port, zenoh_endpoint  # noqa: E402
 
 # 模拟真机：先"连 STM32"几秒，再 listen；把收到的命令追加到文件供断言
 SLOW_FOLLOW = """
@@ -61,6 +61,9 @@ async def running_bridge(**over: Any) -> AsyncIterator[tuple[Bridge, FakeFollowS
     params: dict[str, Any] = dict(
         bridge_host="127.0.0.1",
         bridge_port=free_port(),
+        # 听在一个临时端点：`_ctl` 子进程按配置连过来，不能落到本机 7447 上
+        # 那条正在跑的桥上（否则用例会把动作发给别人）。
+        zenoh_listen_endpoints=(zenoh_endpoint(free_port()),),
         teleop_host="127.0.0.1",
         teleop_port=free_port(),
         follow_host="127.0.0.1",
@@ -293,7 +296,12 @@ class CtlTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("latch", follow.commands)
 
     async def test_bridge_not_running_exits_2(self) -> None:
-        cfg = Config(bridge_host="127.0.0.1", bridge_port=free_port())
+        # 连一个没人听的临时端点；默认 7447 可能正躺着本机那条桥
+        cfg = Config(
+            bridge_host="127.0.0.1",
+            bridge_port=free_port(),
+            zenoh_listen_endpoints=(zenoh_endpoint(free_port()),),
+        )
         result = await ctl.ctl_status(cfg, 1.0)
         self.assertEqual(result.code, 2)
         self.assertIn("没连上桥", "\n".join(result.lines))

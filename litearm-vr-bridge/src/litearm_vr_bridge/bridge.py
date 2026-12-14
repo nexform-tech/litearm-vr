@@ -473,13 +473,22 @@ class Bridge:
                 "跟随服务的命令是自定义的（FOLLOW_SERVER_CMD）：桥改不了它的串口。"
                 "请把口写进那条命令，或去掉 FOLLOW_SERVER_CMD 让桥托管",
             )
+        aggregator = self.cfg.processes.get("status_aggregator")
+        if aggregator is not None and aggregator.kind == KIND_CUSTOM:
+            return self._action_refused(
+                "Unsupported",
+                "汇总服务的命令是自定义的（STATUS_AGGREGATOR_CMD）：桥改不了它的 "
+                "--arm / --gripper。请把口写进那条命令，或去掉 STATUS_AGGREGATOR_CMD "
+                "让桥托管",
+            )
 
         busy = self._link_busy()
         if busy is not None:
             return self._action_refused(
                 "Busy",
                 f"{busy} 正在运行：命令行里的串口是**启动那一刻冻下来的**，"
-                "现在改只会让界面和真机说的不一样。先停掉它们（teleop.stop）再改",
+                "现在改只会让界面和真机说的不一样。先停掉它们（process.stop 或 "
+                "--ctl down）再改",
             )
 
         try:
@@ -491,7 +500,7 @@ class Bridge:
             return _receipt(
                 "arms_set", [],
                 {
-                    "arms": self.manifest.view(self.cfg.follow_endpoint),
+                    "arms": self.manifest.view(self.cfg),
                     "applied": [],
                     "note": "与当前一致，没有改动",
                 },
@@ -511,7 +520,7 @@ class Bridge:
 
         # 落盘成功才改内存 —— 写失败时界面与记录都不能动
         self.manifest.commit(records)
-        view = self.manifest.view(self.cfg.follow_endpoint)
+        view = self.manifest.view(self.cfg)
         specs = self.manifest.apply_to_processes(self.cfg)
         self.cfg = replace(self.cfg, processes=specs)
         self.supervisor.respec(specs)
@@ -573,9 +582,20 @@ class Bridge:
                 "这台桥没有可写的配置覆盖文件（不是从 EnvironmentFile 启动的？）",
             )
 
+        # 覆盖层要写成什么样：值等于**运行中**的值 = 不该有覆盖（把旧覆盖撤掉，
+        # 别让它在下一次重启时突然生效）；值不同才写进去。拿这份"目标覆盖层"
+        # 与落盘那份比，才分得清"真的改了"和"与当前一致"。
+        targets = {
+            path: (
+                settings.MISSING
+                if value == getattr(self.cfg, settings.BY_PATH[path].attr, None)
+                else value
+            )
+            for path, value in coerced.items()
+        }
         changed = sorted(
-            path for path, value in coerced.items()
-            if getattr(self.cfg, settings.BY_PATH[path].attr, None) != value
+            path for path in coerced
+            if targets[path] != self._file_overrides.get(path, settings.MISSING)
         )
         if not changed:
             return _receipt(
@@ -594,7 +614,13 @@ class Bridge:
             path for path in changed
             if settings.BY_PATH[path].apply == settings.APPLY_LIVE
         ]
-        new_file = {**self._file_overrides, **coerced}
+        # 只写改动过的那几项：没改的项不进覆盖层，否则以后改环境变量就压不动它了
+        new_file = dict(self._file_overrides)
+        for path in changed:
+            if targets[path] is settings.MISSING:
+                new_file.pop(path, None)
+            else:
+                new_file[path] = targets[path]
         try:
             settings.save_overrides(self.cfg.overrides_path, new_file)
         except OSError as exc:
@@ -606,9 +632,11 @@ class Bridge:
         # 落盘成功后才改内存：live 档当场生效，restart 档只进覆盖层（等重启）
         self._file_overrides = new_file
         if live_changed:
-            self._effective_overrides.update(
-                {path: coerced[path] for path in live_changed}
-            )
+            for path in live_changed:
+                if targets[path] is settings.MISSING:
+                    self._effective_overrides.pop(path, None)
+                else:
+                    self._effective_overrides[path] = targets[path]
             self._apply_live()
         pending = self._pending_restart()
         newly_pending = [path for path in pending if path not in previous_pending]

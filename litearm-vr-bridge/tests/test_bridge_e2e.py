@@ -585,6 +585,26 @@ class ConsoleActionTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(reply["code"], "Unsupported")
                 self.assertIn("自定义", reply["error"]["message"])
 
+    async def test_arms_set_refuses_custom_aggregator_command(self) -> None:
+        """自定义汇总命令里的口桥也改不了：必须拒绝，不能落一份界面自嗨的记录。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            async with running_bridge(
+                manifest_path=Path(tmp) / "arms.json",
+                processes={
+                    "status_aggregator": ProcessSpec(
+                        name="status_aggregator",
+                        argv=("my-aggregator", "--arm", "armA=/dev/x"),
+                    )
+                },
+            ) as stack:
+                reply = await stack.status.call(
+                    {"action": "arms.set", "devices": {"armA": "/dev/ttyFAKE"}}
+                )
+                assert reply is not None
+                self.assertFalse(reply["ok"], reply)
+                self.assertEqual(reply["code"], "Unsupported")
+                self.assertIn("STATUS_AGGREGATOR_CMD", reply["error"]["message"])
+
     async def test_arms_set_busy_while_follow_is_running(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             async with running_bridge(
@@ -685,6 +705,50 @@ class ConsoleActionTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(reply["ok"], reply)
                 self.assertEqual(reply["result"]["applied"], [])
                 self.assertEqual(reply["result"]["pending_restart"], [])
+
+    async def test_config_set_persists_only_changed_paths(self) -> None:
+        """补丁里没改的值不写进覆盖层，否则会把环境变量永久压住。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            overrides = Path(tmp) / "overrides.json"
+            async with running_bridge(overrides_path=overrides) as stack:
+                reply = await stack.status.call(
+                    {"action": "config.set",
+                     "config": {"bridge": {"log_level": "INFO"},
+                                "safety": {"frame_warn_ms": 120}}}
+                )
+                assert reply is not None
+                self.assertTrue(reply["ok"], reply)
+                self.assertEqual(reply["result"]["changed"], ["safety.frame_warn_ms"])
+                payload = json.loads(overrides.read_text(encoding="utf-8"))
+                self.assertEqual(payload, {"safety.frame_warn_ms": 120})
+
+    async def test_config_set_back_to_active_cancels_a_pending_override(self) -> None:
+        """把重启档改回运行中的值 = 撤掉旧覆盖，别让它在下次重启时突然生效。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            overrides = Path(tmp) / "overrides.json"
+            async with running_bridge(
+                overrides_path=overrides, frame_warn_ms=200.0
+            ) as stack:
+                reply = await stack.status.call(
+                    {"action": "config.set",
+                     "config": {"safety": {"frame_warn_ms": 120}}}
+                )
+                assert reply is not None
+                self.assertTrue(reply["ok"], reply)
+                self.assertIn(
+                    "safety.frame_warn_ms", reply["result"]["pending_restart"]
+                )
+
+                reply = await stack.status.call(
+                    {"action": "config.set",
+                     "config": {"safety": {"frame_warn_ms": 200}}}
+                )
+                assert reply is not None
+                self.assertTrue(reply["ok"], reply)
+                self.assertEqual(reply["result"]["pending_restart"], [])
+                self.assertEqual(
+                    json.loads(overrides.read_text(encoding="utf-8")), {}
+                )
 
     async def test_config_rejections(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

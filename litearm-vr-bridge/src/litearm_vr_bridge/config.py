@@ -410,7 +410,10 @@ class Config:
             fallback_enabled=_bool(e, "FALLBACK_ENABLED", True),
             arm_source=_str(e, "ARM_SOURCE", "follow_server"),
             teleop_real=bool(_arm_host(e, follow_endpoint)),
-            teleop_side=_bool(e, "TELEOP_SIDE", True),
+            # 侧装 = 单臂且不是正装。不能只读 `TELEOP_SIDE`：`TELEOP_UPRIGHT=1`
+            # 也是"切成正装"的写法，判据必须与 `_mount_kind()` 一致，否则页面上
+            # 显示"水平侧装"、实际命令行却是 `--upright`（改回侧装还会被当成没改动）。
+            teleop_side=(_bool(e, "TELEOP_SIDE", True) if dual else not single_upright),
             teleop_viewer=_viewer(e),
             teleop_hand=_bool(e, "TELEOP_HAND", False),
             teleop_gripper=teleop_gripper,
@@ -474,23 +477,29 @@ def _client_endpoint(listen_endpoints: tuple[str, ...]) -> str:
     """汇总服务该连的端点：桥的监听端点，换成回环地址。
 
     `tcp/0.0.0.0:7447` 是监听地址，不能拿来 connect；同机汇总服务连
-    `tcp/127.0.0.1:7447`。桥没监听任何端口时按默认端口给一个 —— 用户可以用
-    `ZENOH_CONNECT_ENDPOINTS` 或 `STATUS_AGGREGATOR_CMD` 自己指路。
+    `tcp/127.0.0.1:7447`。**保留监听端点的协议**（`udp/`、`tls/` 等）：写成
+    `tcp/...` 会让汇总服务连一个没人听的口。桥没监听任何可用端口时按默认端口
+    给一个 —— 用户可以用 `ZENOH_CONNECT_ENDPOINTS` 或 `STATUS_AGGREGATOR_CMD`
+    自己指路。
     """
+    hostport_schemes = ("tcp", "udp", "tls", "quic", "ws", "wss")
     for endpoint in listen_endpoints:
         raw = endpoint.strip()
         if not raw:
             continue
-        if "/" in raw:
-            _, _, hostport = raw.partition("/")
-        else:
-            hostport = raw
+        scheme, sep, hostport = raw.partition("/")
+        if not sep:
+            scheme, hostport = "tcp", raw
+        if scheme not in hostport_schemes:
+            # 不是 host:port 形式的监听（如 unixsock-stream）：换不出可连的地址，
+            # 看下一个；别硬拼一个 tcp 端点出来。
+            continue
         host, _, port = hostport.rpartition(":")
         if not host:
             host, port = hostport, "7447"
         if host in ("0.0.0.0", "::", "[::]", "*"):
             host = "127.0.0.1"
-        return f"tcp/{host}:{port}"
+        return f"{scheme}/{host}:{port}"
     return "tcp/127.0.0.1:7447"
 
 

@@ -183,6 +183,31 @@ class ConfigOverridesTest(unittest.TestCase):
             "tcp/127.0.0.1:7448",
         )
 
+    def test_aggregator_keeps_the_listen_protocol(self) -> None:
+        """监听是 udp/，汇总服务就得连 udp/ —— 拼成 tcp/ 等于连一个没人听的口。"""
+        cfg = Config.from_env(
+            self.env(ZENOH_LISTEN_ENDPOINTS="udp/0.0.0.0:7448")
+        )
+        spec = cfg.processes["status_aggregator"]
+        self.assertEqual(
+            spec.argv[spec.argv.index("--zenoh-connect") + 1],
+            "udp/127.0.0.1:7448",
+        )
+
+    def test_aggregator_skips_endpoints_it_cannot_turn_into_a_client(self) -> None:
+        cfg = Config.from_env(
+            self.env(
+                ZENOH_LISTEN_ENDPOINTS=(
+                    "unixsock-stream/not-a-hostport,tcp/0.0.0.0:7448"
+                )
+            )
+        )
+        spec = cfg.processes["status_aggregator"]
+        self.assertEqual(
+            spec.argv[spec.argv.index("--zenoh-connect") + 1],
+            "tcp/127.0.0.1:7448",
+        )
+
     def test_blank_aggregator_command_disables_it(self) -> None:
         cfg = Config.from_env(self.env(STATUS_AGGREGATOR_CMD="  "))
         self.assertNotIn("status_aggregator", cfg.processes)
@@ -195,6 +220,16 @@ class ConfigOverridesTest(unittest.TestCase):
         self.assertIn("--side", argv)
         self.assertNotIn("--upright", argv)
         self.assertTrue(cfg.teleop_side)
+
+    def test_upright_alias_reports_side_false(self) -> None:
+        """`TELEOP_UPRIGHT=1` 是正装：配置面与快照都得说侧装 = false。"""
+        cfg = Config.from_env(self.env(TELEOP_UPRIGHT="1"))
+        self.assertFalse(cfg.teleop_side)
+        entry = next(
+            item for item in settings.entries(cfg, {}, {}, cfg.base_env)
+            if item["path"] == "machine.side"
+        )
+        self.assertFalse(entry["value"])
 
     def test_gripper_defaults(self) -> None:
         cfg = Config.from_env(self.env(TELEOP_GRIPPER="1"))

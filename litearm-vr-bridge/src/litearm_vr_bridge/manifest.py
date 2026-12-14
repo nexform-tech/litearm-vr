@@ -110,12 +110,9 @@ class Manifest:
         self,
         path: Path | None,
         records: Mapping[str, ArmRecord],
-        *,
-        follow_endpoint: str = "",
     ) -> None:
         self.path = path
         self._records = dict(records)
-        self._follow_endpoint = follow_endpoint
 
     # ── 读 ──────────────────────────────────────────────────────────────────
     @classmethod
@@ -143,7 +140,7 @@ class Manifest:
                     device=record.device or base.device,
                     gripper=record.gripper or base.gripper,
                 )
-        return cls(resolved, records, follow_endpoint=cfg.follow_endpoint)
+        return cls(resolved, records)
 
     def record(self, arm_id: str) -> ArmRecord | None:
         return self._records.get(arm_id)
@@ -165,14 +162,18 @@ class Manifest:
     def arm_ids(self) -> tuple[str, ...]:
         return tuple(self._records)
 
-    def view(self, follow_endpoint: str | None = None) -> list[dict[str, Any]]:
-        """给回执/快照用的臂清单（与上位机 `--fake` 的 `_arm_view()` 同形）。"""
-        follow = self._follow_endpoint if follow_endpoint is None else follow_endpoint
+    def view(self, cfg: Any) -> list[dict[str, Any]]:
+        """给回执/快照用的臂清单（与上位机 `--fake` 的 `_arm_view()` 同形）。
+
+        `device` 用**当前 follow.mode 下生效**的写法，与快照、`ports.list` 和真正
+        重建出来的命令行一致 —— 否则切了模式之后，回执会报一个命令里并不用的旧口。
+        """
+        follow = cfg.follow_endpoint
         return [
             {
                 "arm_id": record.arm_id,
                 "side": record.side,
-                "device": record.device,
+                "device": _mode_device(record.device, cfg),
                 "gripper": record.gripper,
                 "device_source": record.source,
                 "device_confirmed_at": record.confirmed_at,
@@ -227,7 +228,7 @@ class Manifest:
             arm_id: updates.get(arm_id, record.device)
             for arm_id, record in self._records.items()
         }
-        clash = _first_duplicate(effective.values())
+        clash = _first_duplicate(value for value in effective.values() if value)
         if clash is not None:
             raise ManifestError(
                 f"同一个口被指给了两条臂（{clash}）：一个串口只能有一条 follow 开 —— "

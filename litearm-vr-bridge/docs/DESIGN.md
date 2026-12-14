@@ -238,8 +238,11 @@ litearm-studio ──ws 7449──▶ litearm-server（控制器守护）──�
 * 记录落盘在 `~/.config/litearm-vr-bridge/arms.json`（`BRIDGE_MANIFEST_FILE` 可改）；
   换台上位机、桥重启看到的都是同一份。
 * 跟随服务 / teleop / 汇总服务**还在跑**时拒绝（`code: Busy`）：受管进程的命令行是
-  启动那一刻冻下来的，现在改只会让界面和真机说的不一样。先 `teleop.stop` 再改。
+  启动那一刻冻下来的，现在改只会让界面和真机说的不一样。先 `process.stop`（或
+  `--ctl down`）再改 —— `teleop.stop` 只停转发，受管进程还在跑。
 * 跟随服务是自定义命令（`FOLLOW_SERVER_CMD`）时拒绝：桥改不了那条命令里的口。
+* 汇总服务是自定义命令（`STATUS_AGGREGATOR_CMD`）时拒绝：桥改不了它的
+  `--arm` / `--gripper`。
 * 同一个串口指给两条臂、同一个 CAN 口指给两个夹爪 → 拒绝并点名。
 * 落盘成功后才重建 `follow_server` / `status_aggregator` 的命令行 —— 下一次
   `teleop.start` 拉起的就是新口。确认时间只写给真正改动过的那几条臂。
