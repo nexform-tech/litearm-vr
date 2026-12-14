@@ -750,6 +750,66 @@ class ConsoleActionTest(unittest.IsolatedAsyncioTestCase):
                     json.loads(overrides.read_text(encoding="utf-8")), {}
                 )
 
+    async def test_config_set_same_value_keeps_an_applied_restart_override(self) -> None:
+        """已生效的覆盖再存同值：不能删，否则重启后回退到 EnvironmentFile。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            overrides = Path(tmp) / "overrides.json"
+            overrides.write_text(
+                json.dumps({"safety.frame_warn_ms": 120}) + "\n", encoding="utf-8"
+            )
+            cfg = Config.from_env({
+                "FRAME_WARN_MS": "200",
+                "BRIDGE_OVERRIDES_FILE": str(overrides),
+                "BRIDGE_MANIFEST_FILE": str(Path(tmp) / "arms.json"),
+                "TELEOP_CMD": "",
+                "FOLLOW_SERVER_CMD": "",
+                "STATUS_AGGREGATOR_CMD": "",
+            })
+            bridge = Bridge(cfg)
+            self.assertEqual(bridge.cfg.frame_warn_ms, 120.0)
+
+            reply = await bridge.handle_action(
+                {"action": "config.set",
+                 "config": {"safety": {"frame_warn_ms": 120}}}
+            )
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(reply["result"]["applied"], [])
+            self.assertEqual(reply["result"]["pending_restart"], [])
+            self.assertEqual(
+                json.loads(overrides.read_text(encoding="utf-8")),
+                {"safety.frame_warn_ms": 120},
+            )
+
+    async def test_config_set_same_value_keeps_an_applied_live_override(self) -> None:
+        """live 档同理：保存同值不能当场把 DEBUG 掉回环境变量的 INFO。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            overrides = Path(tmp) / "overrides.json"
+            overrides.write_text(
+                json.dumps({"bridge.log_level": "DEBUG"}) + "\n", encoding="utf-8"
+            )
+            cfg = Config.from_env({
+                "LOG_LEVEL": "INFO",
+                "BRIDGE_OVERRIDES_FILE": str(overrides),
+                "BRIDGE_MANIFEST_FILE": str(Path(tmp) / "arms.json"),
+                "TELEOP_CMD": "",
+                "FOLLOW_SERVER_CMD": "",
+                "STATUS_AGGREGATOR_CMD": "",
+            })
+            bridge = Bridge(cfg)
+            self.assertEqual(bridge.cfg.log_level, "DEBUG")
+
+            reply = await bridge.handle_action(
+                {"action": "config.set",
+                 "config": {"bridge": {"log_level": "DEBUG"}}}
+            )
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(reply["result"]["applied"], [])
+            self.assertEqual(bridge.cfg.log_level, "DEBUG")
+            self.assertEqual(
+                json.loads(overrides.read_text(encoding="utf-8")),
+                {"bridge.log_level": "DEBUG"},
+            )
+
     async def test_config_rejections(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             async with running_bridge(

@@ -585,14 +585,19 @@ class Bridge:
         # 覆盖层要写成什么样：值等于**运行中**的值 = 不该有覆盖（把旧覆盖撤掉，
         # 别让它在下一次重启时突然生效）；值不同才写进去。拿这份"目标覆盖层"
         # 与落盘那份比，才分得清"真的改了"和"与当前一致"。
-        targets = {
-            path: (
-                settings.MISSING
-                if value == getattr(self.cfg, settings.BY_PATH[path].attr, None)
-                else value
-            )
-            for path, value in coerced.items()
-        }
+        targets: dict[str, Any] = {}
+        for path, value in coerced.items():
+            stored = self._file_overrides.get(path, settings.MISSING)
+            active = getattr(self.cfg, settings.BY_PATH[path].attr, None)
+            if stored == value:
+                # 覆盖层里已经是这个值（可能已生效，也可能还在 pending）：
+                # 保存同值不能把它撤掉，否则重启后会回退到 EnvironmentFile。
+                targets[path] = stored
+            elif value == active:
+                # 旧覆盖与当前生效值冲突：撤掉它，别让它下次重启时突然生效。
+                targets[path] = settings.MISSING
+            else:
+                targets[path] = value
         changed = sorted(
             path for path in coerced
             if targets[path] != self._file_overrides.get(path, settings.MISSING)
