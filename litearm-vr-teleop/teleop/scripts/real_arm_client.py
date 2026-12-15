@@ -61,7 +61,7 @@ class RealArmClient:
         self._pending = {"left": {}, "right": {}}
         self._request_seq = 0
         self._last_request = {"left": 0.0, "right": 0.0}
-        self._send_locks = {side: threading.Lock() for side in self._socks}
+        self._send_locks = {side: threading.RLock() for side in self._socks}
         self._stop = threading.Event()
         self._state_requests = {side: threading.Event() for side in self._socks}
         self._pollers = [threading.Thread(target=self._request_loop, args=(side,), daemon=True)
@@ -78,14 +78,19 @@ class RealArmClient:
         if s is not None:
             return s
         # 连接失败后 2s 内不重试，避免每帧 connect 阻塞仿真主循环
-        now = time.time()
+        now = time.monotonic()
         if now - self._last_connect[side] < 2.0:
             return None
         self._last_connect[side] = now
         try:
+            s = None
             s = socket.create_connection(self._addrs[side], timeout=1.0)
+            # 小帧连续发送，避免 q 等待上一条 state 的延迟 ACK。
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             s.settimeout(0.02)  # bound command writes; connect runs only in background
         except OSError as e:
+            if s is not None:
+                s.close()
             print(f"[真机][{side}] 连接失败 {self._addrs[side]}: {e}")
             return None
         with self._lock:
@@ -124,13 +129,14 @@ class RealArmClient:
             return False
 
     def start(self, side):
-        with self._lock:
-            self._started[side] = False
-            self._start_pending[side] = True
-            self._holding[side] = False
-            self._command_error[side] = None
-            self._last_q[side] = None   # 上一次会话的目标不得作为保活补发出去
-        return self._send(side, {"cmd": "start"})
+        with self._send_locks[side]:
+            with self._lock:
+                self._started[side] = False
+                self._start_pending[side] = True
+                self._holding[side] = False
+                self._command_error[side] = None
+                self._last_q[side] = None   # 上一次会话的目标不得作为保活补发出去
+            return self._send(side, {"cmd": "start"})
 
     def is_started(self, side):
         with self._lock:
@@ -146,31 +152,39 @@ class RealArmClient:
 
     def hold(self, side):
         """Discard pursuit of the old target without switching control mode."""
-        with self._lock:
-            self._started[side] = False
-            self._start_pending[side] = False
-            self._holding[side] = True
-            self._last_q[side] = None
-        self._send(side, {"cmd": "hold"})
+        with self._send_locks[side]:
+            with self._lock:
+                self._started[side] = False
+                self._start_pending[side] = False
+                self._holding[side] = True
+                self._last_q[side] = None
+            self._send(side, {"cmd": "hold"})
 
     def latch(self, side):
-        self._send(side, {"cmd": "latch"})
+        with self._send_locks[side]:
+            with self._lock:
+                self._holding[side] = False
+                self._started[side] = False
+                self._start_pending[side] = False
+                self._last_q[side] = None
+            self._send(side, {"cmd": "latch"})
 
     def send_q(self, side, q7):
-        now = time.time()
-        if now - self._last_send[side] < 1.0 / self._send_hz:
-            return  # 限流：关节角命令不超过 send_hz，避免串口拥塞
-        self._last_send[side] = now
-        q = [round(float(x), 6) for x in q7]
-        with self._lock:
-            # 有目标在流 = 不再持位。否则 20 Hz 的 hold 保活与 q 流交替下发：
-            # 服务端每帧 q 会清 _holding，随后的 hold 看到 _holding=False 就拿
-            # **实测角** 重置 slew 目标，把回零/任意非 start 触发的 q 流一路拉回
-            # 实测位（A 键时真机不动的根因）。只有显式 hold()/start() 才改这个状态。
-            self._holding[side] = False
-            self._last_q[side] = q
-            self._last_q_time[side] = now
-        self._send(side, {"cmd": "q", "q": q})
+        with self._send_locks[side]:
+            now = time.monotonic()
+            if now - self._last_send[side] < 1.0 / self._send_hz:
+                return  # 限流：关节角命令不超过 send_hz，避免串口拥塞
+            self._last_send[side] = now
+            q = [round(float(x), 6) for x in q7]
+            with self._lock:
+                # 有目标在流 = 不再持位。否则 20 Hz 的 hold 保活与 q 流交替下发：
+                # 服务端每帧 q 会清 _holding，随后的 hold 看到 _holding=False 就拿
+                # **实测角** 重置 slew 目标，把回零/任意非 start 触发的 q 流一路拉回
+                # 实测位（A 键时真机不动的根因）。只有显式 hold()/start() 才改这个状态。
+                self._holding[side] = False
+                self._last_q[side] = q
+            if self._send(side, {"cmd": "q", "q": q}):
+                self._last_q_time[side] = time.monotonic()
 
     def request_state(self, side):
         """Schedule a measured-state query; never connects on the control thread."""
@@ -207,6 +221,11 @@ class RealArmClient:
                         del pending[key]
                 pending[request_id] = now
             self._send(side, {"cmd": "state", "request_id": request_id})
+            self._keepalive(side)
+
+    def _keepalive(self, side):
+        # 与正常命令共用每臂发送锁，避免读取旧目标后被新 q 或 hold 抢先发送。
+        with self._send_locks[side]:
             with self._lock:
                 holding = self._holding[side]
                 started = self._started[side] and self._command_error[side] is None
@@ -214,14 +233,13 @@ class RealArmClient:
             if holding:
                 self._send(side, {"cmd": "hold"})  # idempotent hold stream keepalive
             elif (started and last_q is not None
-                  and time.time() - self._last_q_time[side] > 0.04):
+                    and time.monotonic() - self._last_q_time[side] > 0.04):
                 # 固件 joint_follow 的命令看门狗 100 ms，跳闸即切 fail-soft
                 # 持位（kp=mit_kp×0.6、τ=0），与跟随帧（kp=50、重力前馈）
                 # 来回切换会让臂剧烈抖动。控制环若偶发卡顿 >40 ms，就由本
-                # 线程用最后一帧目标补发保活 —— 目标不变，伺服原地保持，
-                # 不产生任何额外运动。
-                self._send(side, {"cmd": "q", "q": last_q})
-                self._last_q_time[side] = time.time()
+                # 线程用最后一帧目标补发保活；下游限速器可能仍在追赶。
+                if self._send(side, {"cmd": "q", "q": last_q}):
+                    self._last_q_time[side] = time.monotonic()
 
     def get_state(self, side, max_age=0.25):
         """Return fresh measured radians, or None. Never substitutes command q."""
