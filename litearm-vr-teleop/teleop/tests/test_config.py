@@ -308,6 +308,9 @@ def test_launcher_argv_accepted_by_server(launcher):
         (["--source", "ws", "--arm-id", "armB", "--zenoh-mode", "peer",
           "--zenoh-connect", "tcp/10.0.0.9:7447,tcp/10.0.0.9:7448",
           "--zenoh-listen", "tcp/0.0.0.0:7448"], False, False),
+        # home pose 覆盖：两种构型各自七个关节角，必须原样到达服务端
+        (["--q-home", *[str(v) for v in range(7)],
+          "--single-q-home", *[str(v + 1) for v in range(7)]], False, False),
     ]
     for argv, hand_ready, gripper_ready in cases:
         args, _cfg = launcher.parse_args(argv)
@@ -335,11 +338,25 @@ def test_launcher_argv_accepted_by_server(launcher):
         assert bool(getattr(parsed, "hand", False)) == hand_ready
         assert bool(getattr(parsed, "gripper", False)) == gripper_ready
         assert bool(getattr(parsed, "real", False)) == args.real
+        assert tuple(getattr(parsed, "q_home", [])) == tuple(args.q_home or [])
+        assert tuple(getattr(parsed, "single_q_home", [])) \
+            == tuple(args.single_q_home or [])
         if hand_ready:
             assert parsed.hand_remote == args.hand_remote
         if gripper_ready:
             assert parsed.gripper_remote == args.gripper_remote
-    print("[10] 启动脚本拼的 argv 全部被服务端解析器接住（含 --no-hand/--no-real）")
+
+    # 命令行给出的 home pose 必须真的覆盖进 SimConfig（不是只被 argparse 接住）
+    home = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]
+    args, _ = launcher.parse_args(["--q-home", *[str(v) for v in home]])
+    forwarded = launcher.build_server_argv(args, False, False)
+    parsed = server._build_parser().parse_args(forwarded)
+    merged = server._merge_args({}, parsed)
+    assert get(merged, "sim.q_home") == home
+    assert not hasattr(parsed, "single_q_home"), \
+        "没给的 home pose 不能被命令行默认值覆盖"
+    print("[10] 启动脚本拼的 argv 全部被服务端解析器接住（含 --no-hand/--no-real、"
+          "home pose 覆盖）")
 
 
 def test_package_preflight(launcher):

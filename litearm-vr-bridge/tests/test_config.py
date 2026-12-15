@@ -284,6 +284,35 @@ class ConfigFromEnvTest(unittest.TestCase):
         self.assertNotIn("--upright", argv)
         self.assertEqual(cfg.teleop_mount, "single_side")
 
+    def test_home_pose_reaches_teleop_argv_for_side_and_upright(self) -> None:
+        pose = "[-1.57, 0.6, 0, -1.7, 0, 0, 0]"
+        side = Config.from_env(self.env(TELEOP_HOME_POSE=pose))
+        argv = side.processes["teleop"].argv
+        index = argv.index("--q-home")
+        self.assertEqual(
+            list(argv[index + 1:index + 8]),
+            ["-1.57", "0.6", "0", "-1.7", "0", "0", "0"],
+        )
+        self.assertNotIn("--single-q-home", argv)
+
+        upright = Config.from_env(
+            self.env(),
+            overrides={"machine.mount": "single_upright", "teleop.home_pose": pose},
+        )
+        argv = upright.processes["teleop"].argv
+        index = argv.index("--single-q-home")
+        self.assertEqual(
+            list(argv[index + 1:index + 8]),
+            ["-1.57", "0.6", "0", "-1.7", "0", "0", "0"],
+        )
+        self.assertNotIn("--q-home", argv)
+
+    def test_invalid_home_pose_falls_back_to_the_yaml(self) -> None:
+        cfg = Config.from_env(self.env(TELEOP_HOME_POSE="1,2,3"))
+        self.assertEqual(cfg.teleop_home_pose, "")
+        self.assertNotIn("--q-home", cfg.processes["teleop"].argv)
+        self.assertNotIn("--single-q-home", cfg.processes["teleop"].argv)
+
     def test_real_left_override(self) -> None:
         cfg = Config.from_env(self.env(TELEOP_REAL_LEFT="127.0.0.1:9002"))
         argv = cfg.processes["teleop"].argv
