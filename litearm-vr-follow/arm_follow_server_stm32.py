@@ -257,10 +257,15 @@ class ArmFollowServer:
     REST_EPS = 1e-4    # rad: 逐轴偏差低于此视为"没动"
     BREAK_EPS = 1e-3   # rad: 逐轴偏差达此立即破冰（继续跟随）
     HOLD_FRAMES = 5    # 连续 N 帧"没动"才进入冻结
+    # 上述 q 帧按 teleop 的控制周期到达（默认 60Hz）。jf/js/mit 由后台线程按
+    # `stream_hz` 插值重发，固件看到的目标因此是连续小步而非 60Hz 阶跃；
+    # 超过本超时没有新的 q/hold 命令就停止重发，让固件 0.1s 看门狗 fail-soft
+    # （保持原来的断连保护语义）。
+    STREAM_IDLE_TIMEOUT = 0.25   # s
 
     def __init__(self, port, mode="mit", kp=None, kd=None, sp=0.5,
                  q_min=None, q_max=None, max_speed=None, max_accel=None,
-                 transport_factory=None):
+                 transport_factory=None, stream_hz=200.0):
         print(f"[真机] 连接 STM32 {port or '(自动发现 CDC)'} mode={mode}", flush=True)
         self._arm = Stm32Arm(port, transport_factory=transport_factory)
         if self._arm.n != 7:
@@ -295,6 +300,17 @@ class ArmFollowServer:
         self._last_target = None             # 最近一帧仿真下发目标(原始, 未 slew)
         self._anchor = None                  # 静止保持锚点(粘滞设定点)
         self._hold_count = 0                 # 连续"目标几乎不变"帧计数
+        # jf/js/mit 的固定频率插值重发。`j` 模式例外：MOVE_J 每帧重规划，
+        # 保持"收到一帧发一帧"，避免高频重启 S 曲线。
+        self._stream_hz = max(1.0, float(stream_hz))
+        self._stream_period = 1.0 / self._stream_hz
+        self._stream_stop = threading.Event()
+        self._stream_thread = None
+        self._last_cmd_t = 0.0               # monotonic: 最近 q/hold 命令
+        self._last_stream_t = None           # monotonic: 上一次下发
+        self._command_target = None          # clamp+sticky 后等待插值下发的目标
+        print(f"[真机] stream_hz={self._stream_hz:g} "
+              f"(jf/js/mit 插值重发; j 模式不生效)", flush=True)
 
     def _apply_firmware_limits(self):
         if (self._q_min is None or self._q_max is None or
@@ -383,6 +399,69 @@ class ArmFollowServer:
                 self._dq_cmd[i] = v
         return list(self._q_cmd)
 
+    # ---- 固定频率插值重发 (jf/js/mit) ----
+    def _ensure_stream_thread(self):
+        """按需启动重发线程；已在跑则幂等返回。"""
+        if self._mode == "j":
+            return
+        if getattr(self, "_stream_stop", None) is None:
+            return  # 测试用 __new__ 构造的对象没有流状态
+        t = self._stream_thread
+        if t is not None and t.is_alive():
+            return
+        self._stream_stop.clear()
+        t = threading.Thread(target=self._stream_loop, daemon=True,
+                             name="follow_stream")
+        self._stream_thread = t
+        t.start()
+
+    def _stop_stream(self, timeout=1.0):
+        """停止重发线程并等待退出（serve 退出 / 测试清理用）。"""
+        self._stream_stop.set()
+        t = self._stream_thread
+        if (t is not None and t.is_alive()
+                and t is not threading.current_thread()):
+            t.join(timeout)
+        self._stream_thread = None
+
+    def _stream_loop(self):
+        while not self._stream_stop.is_set():
+            started = time.monotonic()
+            self._stream_tick(started)
+            delay = self._stream_period - (time.monotonic() - started)
+            if delay > 0 and self._stream_stop.wait(delay):
+                return
+
+    def _stream_tick(self, now):
+        """推进一拍 slew 并发帧。发送在锁外，避免串口等待阻塞 ping/state。"""
+        with self._lock:
+            if not self._following or self._mode == "j":
+                return
+            if self._command_target is None:
+                return
+            if now - self._last_cmd_t > self.STREAM_IDLE_TIMEOUT:
+                # 控制端已不再发命令：停止重发，固件 0.1s 看门狗会 fail-soft。
+                return
+            dt = (self._stream_period if self._last_stream_t is None
+                  else max(1e-4, min(0.05, now - self._last_stream_t)))
+            self._last_stream_t = now
+            q7 = self._slew_target(self._command_target, dt)
+            dq7 = list(self._dq_cmd)
+            mode, kp, kd = self._mode, self._kp, self._kd
+        try:
+            if mode == "js":
+                self._arm.move_js_stream(q7, dq7)
+            elif mode == "jf":
+                self._arm.joint_follow_stream(q7, dq7, kp, kd)
+            else:
+                self._arm.send_mit_all(q7, kp, kd)
+        except Exception as e:
+            # 线程不能因为一次串口/协议异常就退出；限频打印，下一拍继续尝试。
+            now2 = time.time()
+            if now2 - self._last_stream_err > 2.0:
+                self._last_stream_err = now2
+                print(f"[真机] {mode} 帧被拒: {e}", flush=True)
+
     # ---- 命令处理 ----
     def handle(self, msg: dict) -> dict:
         cmd = msg.get("cmd")
@@ -401,6 +480,7 @@ class ArmFollowServer:
                 following = self._following
             if (following and st is not None
                     and st["enabled"] and st["joint_fault"] == 0):
+                self._ensure_stream_thread()   # 线程异常退出后可恢复
                 return {"ok": True, "cmd": cmd, "already": True}
             ok = self._arm.enable()              # 清故障+使能, 返回是否真的已使能
             q = self._arm.get_q()
@@ -412,8 +492,12 @@ class ArmFollowServer:
                                  "先 home 回零清关节故障"}
             with self._lock:
                 self._following = True
+                self._command_target = None   # 等第一帧 q，不用旧目标
+                self._last_stream_t = None
+                self._last_cmd_t = time.monotonic()
                 if q:
                     self._reset_slew(q)
+            self._ensure_stream_thread()
             resp = {"ok": True, "cmd": cmd}
             if q:
                 resp["q"] = q
@@ -425,13 +509,18 @@ class ArmFollowServer:
                 return {"ok": False, "error": "q 必须是 7 个数值"}
             with self._lock:
                 self._following = False
+                self._command_target = None
             print(f"[真机] movej → {[round(x, 4) for x in q7]} (阻塞中)", flush=True)
             ok = self._arm.movej(q7, sp=self._sp)
             print(f"[真机] movej 到位 ok={ok}", flush=True)
             if ok:
                 with self._lock:
                     self._following = True
+                    self._command_target = None   # 等下一帧 q，避免被旧目标拉走
+                    self._last_stream_t = None
+                    self._last_cmd_t = time.monotonic()
                     self._reset_slew(q7)
+                self._ensure_stream_thread()
             return {"ok": ok, "cmd": cmd}
 
         if cmd == "q":
@@ -441,6 +530,7 @@ class ArmFollowServer:
                 return {"ok": False, "error": "q 必须是 7 个数值"}
             with self._lock:
                 self._last_target = list(q7)   # 记录仿真下发的原始目标
+                self._last_cmd_t = time.monotonic()
                 if self._following:
                     q7, clamped = self._clamp_to_joint_limits(q7)
                     if clamped:
@@ -454,33 +544,33 @@ class ArmFollowServer:
                             print("[真机] 目标超出关节限位, 已 clamp: %s" % detail,
                                   flush=True)
                     q7 = self._sticky_hold(q7)   # 静止保持：目标几乎不变则冻结去漂移
-                    now = time.time()
-                    dt = 0.05 if self._last_t is None else max(1e-4, min(0.05, now - self._last_t))
-                    self._last_t = now
                     if self._q_cmd is None:
                         self._reset_slew(q7)
-                    else:
-                        q7 = self._slew_target(q7, dt)
-                    try:
-                        if self._mode == "j":
-                            self._arm.move_j_stream(q7, sp=self._sp)
-                        elif self._mode == "js":
-                            self._arm.move_js_stream(q7, self._dq_cmd)
-                        elif self._mode == "jf":
-                            self._arm.joint_follow_stream(q7, self._dq_cmd,
-                                                          self._kp, self._kd)
-                        else:
-                            self._arm.send_mit_all(q7, self._kp, self._kd)
-                    except LiteArmError as e:
-                        # 旧 arm_console 的 _send 是 fire-and-forget、不会抛; SDK 会 ——
-                        # 而这条分支跑在连接线程里、本文件对 handle() 没有兜底, 抛出会
-                        # 直接掐掉该连接。故在此转成响应, 并限频打印(这条路径 100Hz)。
+                    if self._mode == "j":
+                        # MOVE_J 每帧重规划，不能固定高频重发（会不断重启 S 曲线）。
+                        # 保持原来的「收到一帧发一帧」。
                         now = time.time()
-                        if now - self._last_stream_err > 2.0:
-                            self._last_stream_err = now
-                            print(f"[真机] {self._mode} 帧被拒: {e}", flush=True)
-                        return {"ok": False, "cmd": cmd,
-                                "error": f"{self._mode} 帧被拒: {e}"}
+                        dt = (0.05 if self._last_t is None
+                              else max(1e-4, min(0.05, now - self._last_t)))
+                        self._last_t = now
+                        q7 = self._slew_target(q7, dt)
+                        try:
+                            self._arm.move_j_stream(q7, sp=self._sp)
+                        except LiteArmError as e:
+                            # 旧 arm_console 的 _send 是 fire-and-forget、不会抛; SDK 会 ——
+                            # 而这条分支跑在连接线程里、本文件对 handle() 没有兜底, 抛出会
+                            # 直接掐掉该连接。故在此转成响应, 并限频打印。
+                            now = time.time()
+                            if now - self._last_stream_err > 2.0:
+                                self._last_stream_err = now
+                                print(f"[真机] {self._mode} 帧被拒: {e}", flush=True)
+                            return {"ok": False, "cmd": cmd,
+                                    "error": f"{self._mode} 帧被拒: {e}"}
+                    else:
+                        # jf/js/mit：只更新目标，由后台线程按 stream_hz 插值重发。
+                        self._command_target = list(q7)
+            if self._following:
+                self._ensure_stream_thread()
             return {"ok": True, "cmd": cmd}
 
         if cmd == "hold":
@@ -493,24 +583,23 @@ class ArmFollowServer:
                 if q is None:
                     return {"ok": False, "cmd": cmd, "error": "no measured or commanded hold position"}
                 self._reset_slew(q)
+                self._last_cmd_t = time.monotonic()
+                self._last_stream_t = None
+                self._command_target = list(q)
                 # Preserve mode and gains; never use movej/latch for grip release.
-                if self._following:
+                if self._following and self._mode == "j":
                     try:
-                        if self._mode == "j":
-                            self._arm.move_j_stream(q, sp=self._sp)
-                        elif self._mode == "js":
-                            self._arm.move_js_stream(q, self._dq_cmd)
-                        elif self._mode == "jf":
-                            self._arm.joint_follow_stream(q, self._dq_cmd, self._kp, self._kd)
-                        else:
-                            self._arm.send_mit_all(q, self._kp, self._kd)
+                        self._arm.move_j_stream(q, sp=self._sp)
                     except LiteArmError as exc:
                         return {"ok": False, "cmd": cmd, "error": str(exc)}
+            if self._following:
+                self._ensure_stream_thread()
             return {"ok": True, "cmd": cmd, "measured": measured["valid"]}
 
         if cmd == "latch":
             with self._lock:
                 self._following = False
+                self._command_target = None
             q = self._arm.get_q()
             if not q:
                 # get_q() 现在无状态帧时返回 None（旧版返回 [0]*7）。若照旧往下走，
@@ -525,12 +614,14 @@ class ArmFollowServer:
         if cmd == "stop":
             with self._lock:
                 self._following = False
+                self._command_target = None
             self._arm.emergency()
             return {"ok": True, "cmd": cmd}
 
         if cmd == "home":
             with self._lock:
                 self._following = False
+                self._command_target = None
             print("[真机] home 回零 (阻塞中)", flush=True)
             ok = self._arm.home()
             print(f"[真机] home 到位 ok={ok}", flush=True)
@@ -589,7 +680,8 @@ class ArmFollowServer:
                     continue
                 print(f"[服务] 客户端接入: {addr}", flush=True)
                 threading.Thread(target=self._serve_conn, args=(conn, addr), daemon=True).start()
-        # 退出监听循环后: 打断跟随并就地持位 (防塌臂), 再结束进程
+        # 退出监听循环后: 先停重发线程, 再打断跟随并就地持位 (防塌臂)
+        self._stop_stream()
         self._interrupt_and_hold()
         print("[服务] 已安全退出", flush=True)
 
@@ -631,6 +723,7 @@ class ArmFollowServer:
         """打断: 停止跟随并就地持位 (movej 到当前角, 固件增刚持位防塌臂)。"""
         with self._lock:
             self._following = False
+            self._command_target = None
         try:
             q = self._arm.get_q()
             if q:
@@ -654,10 +747,13 @@ def main():
     p.add_argument("--q-max", type=float, nargs=7, default=None)
     p.add_argument("--max-speed", type=float, nargs=7, default=None)
     p.add_argument("--max-accel", type=float, nargs=7, default=None)
+    p.add_argument("--stream-hz", type=float, default=200.0,
+                   help="jf/js/mit 目标插值重发频率 Hz (默认 200; j 模式不生效)")
     args = p.parse_args()
 
     server = ArmFollowServer(args.port, args.mode, args.kp, args.kd, args.sp,
-                             args.q_min, args.q_max, args.max_speed, args.max_accel)
+                             args.q_min, args.q_max, args.max_speed, args.max_accel,
+                             stream_hz=args.stream_hz)
 
     # Ctrl+C / kill 时先打断机械臂就地持位, 再退出进程 (防跟随中突然断连塌臂)
     def _on_signal(signum, frame):

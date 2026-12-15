@@ -42,6 +42,7 @@ SCHEMA = {
         ("q_max", "q-max", "nargs"),
         ("max_speed", "max-speed", "nargs"),
         ("max_accel", "max-accel", "nargs"),
+        ("stream_hz", "stream-hz", "scalar"),
     ]),
     "arm_sdk": ("arm_follow_server_sdk.py", [
         ("config", "config", "scalar"),

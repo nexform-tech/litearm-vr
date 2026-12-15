@@ -38,6 +38,7 @@ import ast
 import math
 from pathlib import Path
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -46,7 +47,7 @@ def server_class(filename, **dependencies):
     tree = ast.parse((Path(__file__).parent / filename).read_text())
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "ArmFollowServer")
     namespace = {"sdk_response": sdk_response, "LiteArmError": RuntimeError,
-                 "math": math, "threading": threading, **dependencies}
+                 "math": math, "threading": threading, "time": time, **dependencies}
     exec(compile(ast.Module(body=[node], type_ignores=[]), filename, "exec"), namespace)
     return namespace["ArmFollowServer"]
 
@@ -123,8 +124,8 @@ class HoldTests(unittest.TestCase):
             self.assertEqual(server._q_cmd, expected)
             self.assertIsNone(server._last_target)
             self.assertEqual(server._dq_cmd, [0]*7)
-            server._arm.joint_follow_stream.assert_called_once_with(
-                expected, [0]*7, [50]*7, [2]*7)
+            # hold now only re-anchors the target; the stream thread sends it.
+            self.assertEqual(server._command_target, expected)
             server._arm.measured_state.return_value = {"valid": True, "q": [0.5]*7}
             server.handle({"cmd": "hold"})
             self.assertEqual(server._q_cmd, expected, "hold keepalive must not re-anchor")

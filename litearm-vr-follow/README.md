@@ -356,6 +356,14 @@ bypass the old pinocchio shipped with ROS Humble and built against numpy 1.x.
 `--mode` has four choices matching the firmware's four follow methods: `jf`
 (joint follow, **default**) / `js` / `j` / `mit`.
 
+For `jf` / `js` / `mit`, incoming `q` frames are resampled by a background
+thread at `--stream-hz` (default 200 Hz, `stream_hz` in `follow.yaml`). The
+firmware sees small, continuous target steps instead of the upstream 60 Hz
+step, which removes most of the `Kp·Δq` / `B·Δdq` torque staircase. `j` keeps
+one frame per command because MOVE_J replans its S-curve. Re-sending stops
+after 0.25 s without a new `q`/`hold`, so the firmware watchdog still fails
+soft when the control link dies.
+
 Note: **the serial port is exclusive**. Do not run `cat /dev/ttyACM0` or leave
 another serial tool holding the port while the service runs.
 

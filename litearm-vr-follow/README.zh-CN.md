@@ -273,6 +273,12 @@ sdk 版依赖 `pylitearm`（走 `can0`）。`run_sdk_server.sh` 里有一段对 
 
 `--mode` 四选一，对应固件的四种跟随方式：`jf`（joint follow，**默认**）/ `js` / `j` / `mit`。
 
+`jf` / `js` / `mit` 下，收到的 `q` 帧由后台线程按 `--stream-hz`（默认 200 Hz，
+对应 `follow.yaml` 的 `stream_hz`）插值重发。固件看到的是连续小步目标，而不是
+上游 60 Hz 的阶跃，从而消掉大部分 `Kp·Δq` / `B·Δdq` 力矩台阶。`j` 模式保持
+「收到一帧发一帧」（MOVE_J 每帧重规划 S 曲线）。超过 0.25 s 没有新的 `q`/`hold`
+命令就停止重发，控制链路断开时固件看门狗仍会 fail-soft。
+
 ⚠️ **串口独占**：跑服务时别同时 `cat /dev/ttyACM0`，或用别的串口工具占着串口。
 
 ## 安全相关的坑（踩过，别改回去）
