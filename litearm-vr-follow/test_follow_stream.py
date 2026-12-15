@@ -2,18 +2,27 @@
 # -*- coding: utf-8 -*-
 """固定频率插值重发（--stream-hz）的离线回归测试。
 
-用假臂替换 Stm32Arm，不碰串口/CAN：
+用假臂替换 Stm32Arm，不碰串口/CAN，也不依赖 litearm SDK：
   1. 收到一帧 q 后，jf 帧按 stream_hz 连续重发，目标小步推进（不是 60Hz 阶跃）
   2. 停止发命令超过 STREAM_IDLE_TIMEOUT 后停止重发（固件看门狗 fail-soft 语义）
   3. hold 由保活命令维持重发
   4. j 模式保持「收到一帧发一帧」，不起重发线程
   5. latch 后停止重发
 """
+import ast
+import math
+from pathlib import Path
+import threading
 import time
 import unittest
-from unittest import mock
 
-import arm_follow_server_stm32 as mod
+
+def _to7(v):
+    try:
+        vals = [float(x) for x in v]
+    except (TypeError, ValueError):
+        return None
+    return vals if len(vals) == 7 else None
 
 
 class FakeArm:
@@ -68,13 +77,24 @@ class FakeArm:
         return True
 
 
+def server_class(**dependencies):
+    """Load ArmFollowServer without importing the optional hardware SDK."""
+    tree = ast.parse((Path(__file__).parent / "arm_follow_server_stm32.py").read_text())
+    node = next(n for n in tree.body
+                if isinstance(n, ast.ClassDef) and n.name == "ArmFollowServer")
+    namespace = {"_to7": _to7, "LiteArmError": RuntimeError, "math": math,
+                 "threading": threading, "time": time,
+                 "Stm32Arm": FakeArm, **dependencies}
+    exec(compile(ast.Module(body=[node], type_ignores=[]),
+                 "arm_follow_server_stm32.py", "exec"), namespace)
+    return namespace["ArmFollowServer"]
+
+
 class StreamRateTest(unittest.TestCase):
     def setUp(self):
         FakeArm.instances.clear()
-        patcher = mock.patch.object(mod, "Stm32Arm", FakeArm)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        self.srv = mod.ArmFollowServer(port=None, mode="jf", stream_hz=200.0)
+        self.cls = server_class()
+        self.srv = self.cls(port=None, mode="jf", stream_hz=200.0)
         self.addCleanup(self.srv._stop_stream)
 
     def _sent(self, kind):
@@ -120,7 +140,7 @@ class StreamRateTest(unittest.TestCase):
         self.assertGreater(len(self.srv._arm.sent), n + 5)
 
     def test_j_mode_sends_only_on_received_frames(self):
-        srv = mod.ArmFollowServer(port=None, mode="j", stream_hz=200.0)
+        srv = self.cls(port=None, mode="j", stream_hz=200.0)
         self.addCleanup(srv._stop_stream)
 
         srv.handle({"cmd": "start"})
