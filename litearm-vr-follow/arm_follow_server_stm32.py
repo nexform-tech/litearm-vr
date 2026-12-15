@@ -349,7 +349,7 @@ class ArmFollowServer:
         if dev < self.REST_EPS:              # 几乎不动 → 累计到阈值后冻结
             self._hold_count += 1
             if self._hold_count >= self.HOLD_FRAMES:
-                self._dq_cmd = [0.0] * 7     # 冻结时清速度前馈(jf/js 发 dq)
+                # 只冻结输入目标。限速后的指令可能还在追赶，由 _slew_target 到位后清零速度。
                 return list(self._anchor)
         else:
             self._hold_count = 0             # 边缘带内：照常跟随（避免双死区）
