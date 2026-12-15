@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import tempfile
 from dataclasses import dataclass
@@ -46,7 +47,9 @@ __all__ = [
     "SettingsError",
     "SETTINGS",
     "BY_PATH",
+    "MOUNT_ENV",
     "coerce",
+    "parse_home_pose",
     "config_home",
     "default_overrides_path",
     "default_manifest_path",
@@ -143,6 +146,12 @@ SETTINGS: tuple[Setting, ...] = (
         "machine.gripper", "bool", "teleop_gripper", ("TELEOP_GRIPPER",),
         APPLY_RESTART,
         doc="夹爪开关（经远端 gripper_server；CAN 口在臂映射卡里改）",
+    ),
+    Setting(
+        "teleop.home_pose", "text", "teleop_home_pose", ("TELEOP_HOME_POSE",),
+        APPLY_RESTART,
+        doc="七关节 home 位姿（弧度，JSON 数组或逗号分隔）；留空 = 用 "
+            "teleop.yaml 的 sim.q_home/single_q_home；保存后需重启桥",
     ),
     # ── 跟随服务怎么跑 ──────────────────────────────────────────────────────
     Setting(
@@ -352,6 +361,43 @@ _TRUE = ("1", "true", "yes", "y", "on")
 _FALSE = ("0", "false", "no", "n", "off")
 
 
+def parse_home_pose(value: Any) -> list[float]:
+    """把七关节 home pose 解析成弧度列表；空串 = 未设置。
+
+    接受 JSON 数组（`[-1.57, 0.6, ...]`）或逗号/空格分隔的七个数字。落盘统一写成
+    JSON 数组，页面里看到的也是这一份。
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        try:
+            parsed: Any = json.loads(text)
+        except ValueError:
+            parsed = text.replace(",", " ").split()
+    elif isinstance(value, (list, tuple)):
+        parsed = list(value)
+    else:
+        raise SettingsError(f"teleop.home_pose 得是七个数字，拿到 {value!r}")
+    if not isinstance(parsed, (list, tuple)):
+        raise SettingsError(f"teleop.home_pose 得是七个数字，拿到 {value!r}")
+    try:
+        numbers = [float(item) for item in parsed]
+    except (TypeError, ValueError):
+        raise SettingsError(
+            f"teleop.home_pose 得是七个数字，拿到 {value!r}"
+        ) from None
+    if len(numbers) != 7:
+        raise SettingsError(
+            f"teleop.home_pose 需要 7 个关节角，拿到 {len(numbers)} 个"
+        )
+    if not all(math.isfinite(number) for number in numbers):
+        raise SettingsError("teleop.home_pose 不能包含 NaN / inf")
+    return numbers
+
+
 def coerce(spec: Setting, value: Any) -> Any:
     """把页面交回来的值转成桥内部的值；不认就抛 `SettingsError`（带原话）。"""
     if spec.kind == "bool":
@@ -383,6 +429,10 @@ def coerce(spec: Setting, value: Any) -> Any:
         raise SettingsError(
             f"{spec.path} 只认 {' / '.join(spec.values)}，拿到 {value!r}"
         )
+
+    if spec.path == "teleop.home_pose":
+        numbers = parse_home_pose(value)
+        return "" if not numbers else json.dumps(numbers)
 
     return str(value)
 

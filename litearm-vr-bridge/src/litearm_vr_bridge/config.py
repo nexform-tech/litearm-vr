@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import shlex
 from dataclasses import dataclass, field, replace
@@ -24,6 +26,8 @@ from pathlib import Path
 
 from . import settings
 from .protocol import DEFAULT_ARM_ID, PREFIX
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "Config",
@@ -247,6 +251,8 @@ class Config:
     teleop_side: bool = True          # 默认单臂水平侧装（origin/main 起的构型）
     #: 整机构型：single_side / single_upright / dual_side / dual_upright
     teleop_mount: str = "single_side"
+    #: 七关节 home 位姿（JSON 数组字符串）；空 = 用 teleop.yaml 的默认
+    teleop_home_pose: str = ""
     teleop_viewer: str = "gui"
     teleop_hand: bool = False
     teleop_gripper: bool = False
@@ -398,6 +404,15 @@ class Config:
             else "single_upright" if single_upright
             else "single_side"
         )
+        teleop_home_pose = _str(e, "TELEOP_HOME_POSE", "")
+        if teleop_home_pose:
+            try:
+                teleop_home_pose = json.dumps(
+                    settings.parse_home_pose(teleop_home_pose)
+                )
+            except settings.SettingsError as exc:
+                log.warning("TELEOP_HOME_POSE 不合规，回退到 teleop.yaml：%s", exc)
+                teleop_home_pose = ""
         teleop_gripper = _bool(e, "TELEOP_GRIPPER", False)
         # 夹爪 CAN 口：显式写了 `GRIPPER_CAN` 就算"这条臂有夹爪"（汇总服务要轮询它，
         # 臂映射卡要显示它），与 teleop 是否经它下发开合命令是两件事 ——
@@ -429,6 +444,7 @@ class Config:
             # 显示"水平侧装"、实际命令行却是 `--upright`（改回侧装还会被当成没改动）。
             teleop_side=(_bool(e, "TELEOP_SIDE", True) if dual else not single_upright),
             teleop_mount=teleop_mount,
+            teleop_home_pose=teleop_home_pose,
             teleop_viewer=_viewer(e),
             teleop_hand=_bool(e, "TELEOP_HAND", False),
             teleop_gripper=teleop_gripper,
@@ -647,6 +663,23 @@ def _launcher_argv(env: dict[str, str], cfg: Config, teleop_dir: Path) -> list[s
         argv.append("--upright")
     else:
         argv.append("--side")
+
+    if cfg.teleop_home_pose:
+        try:
+            home_pose = settings.parse_home_pose(cfg.teleop_home_pose)
+        except settings.SettingsError as exc:
+            log.warning("teleop.home_pose 不合规，忽略：%s", exc)
+            home_pose = []
+        if home_pose:
+            upright = (
+                dual and (
+                    _bool(env, "TELEOP_UPRIGHT", False)
+                    or _bool(env, "TELEOP_DUAL_UPRIGHT", False)
+                )
+            ) or (not dual and single_upright)
+            argv += ["--single-q-home" if upright else "--q-home"] + [
+                f"{value:g}" for value in home_pose
+            ]
 
     argv += ["--viewer", _viewer(env)]
 

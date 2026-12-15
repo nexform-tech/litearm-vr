@@ -800,6 +800,12 @@ def _build_parser():
                     default=argparse.SUPPRESS,
                     help="单臂侧装 = 单左臂（默认开启；左手柄驱动、home/映射取双臂侧装左臂，"
                          "真机走 :9001；传 --no-side 或 --upright 切单臂正装）")
+    ap.add_argument("--q-home", type=float, nargs=7, default=argparse.SUPPRESS,
+                    metavar="Q",
+                    help="侧装（单/双臂）的 home 七关节角（弧度）；覆盖 sim.q_home")
+    ap.add_argument("--single-q-home", type=float, nargs=7,
+                    default=argparse.SUPPRESS, metavar="Q",
+                    help="正装（单/双臂）的 home 七关节角（弧度）；覆盖 sim.single_q_home")
     ap.add_argument("--viewer", choices=["gui", "rviz", "none"], default=argparse.SUPPRESS,
                     help="显示后端：gui=pybullet 窗口（默认）/ rviz=RViz2 / "
                          "none=无窗口（DIRECT，不起 RViz2）")
@@ -882,6 +888,8 @@ _OPTION_PATHS = {
     "dual": "robot.dual",
     "upright": "robot.upright",
     "side": "robot.side",
+    "q_home": "sim.q_home",
+    "single_q_home": "sim.single_q_home",
     "viewer": "robot.viewer",
     "probe": "robot.probe",
     "ik": "tuning.ik",

@@ -40,6 +40,21 @@ class CoerceTest(unittest.TestCase):
         spec = settings.BY_PATH["follow.serial"]
         self.assertEqual(settings.coerce(spec, "/dev/ttyUSB0"), "/dev/ttyUSB0")
 
+    def test_home_pose_parses_json_and_comma_forms(self) -> None:
+        spec = settings.BY_PATH["teleop.home_pose"]
+        canonical = "[-1.57, 0.6, 0.0, -1.7, 0.0, 0.0, 0.0]"
+        self.assertEqual(settings.coerce(spec, ""), "")
+        self.assertEqual(
+            settings.coerce(spec, "[-1.57, 0.6, 0, -1.7, 0, 0, 0]"), canonical
+        )
+        self.assertEqual(
+            settings.coerce(spec, "-1.57, 0.6, 0, -1.7, 0, 0, 0"), canonical
+        )
+        for bad in ("1,2,3", "nan,0,0,0,0,0,0", "a,b,c,d,e,f,g", "[1,2,3]"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(settings.SettingsError):
+                    settings.coerce(spec, bad)
+
 
 class OverridesFileTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -149,6 +164,16 @@ class SchemaViewTest(unittest.TestCase):
         self.assertEqual(mount["value"], "single_side")
         self.assertEqual(mount["apply"], "restart")
         self.assertNotIn("machine.side", entries)
+
+    def test_schema_publishes_the_home_pose(self) -> None:
+        entries = {
+            entry["path"]: entry
+            for entry in settings.entries(Config(), {}, {}, {})
+        }
+        entry = entries["teleop.home_pose"]
+        self.assertEqual(entry["kind"], "text")
+        self.assertEqual(entry["value"], "")
+        self.assertEqual(entry["apply"], "restart")
 
     def test_schema_lists_overrides_file(self) -> None:
         result = settings.schema(
