@@ -50,12 +50,13 @@ from litearm_teleop.effector_node import (EffectorConfigError,
 from litearm_teleop.joint_stream import (AsyncJointPublisher, STREAM_IK,
                                          STREAM_SIM_COMMAND, STREAM_SIM_CURRENT,
                                          joints_topic)
-from litearm_teleop.teleop_sim import (DEFAULT_TCP_OFFSET, LiteArmTeleopSim,
-                                       sim_config_from_config, tuning_from_config)
+from litearm_teleop.teleop_sim import (DEFAULT_TCP_OFFSET, HomeOutOfRangeError,
+                                       LiteArmTeleopSim, sim_config_from_config,
+                                       tuning_from_config)
 from litearm_teleop.vr_source import (DEFAULT_ARM_ID, DEFAULT_SOURCE,
                                       DEFAULT_ZENOH_CONNECT, DEFAULT_ZENOH_LISTEN,
                                       DEFAULT_ZENOH_MODE, ZenohFrameSource,
-                                      frame_topic)
+                                      frame_topic, teleop_rpc_topic)
 
 # ROS2 发布（可选；--no-ros 或环境无 rclpy 时禁用）
 try:
@@ -68,6 +69,13 @@ except Exception:
 
 # 客户端 controller 字段名 → 遥操 side（左手→left 臂，右手→right 臂）
 HAND_TO_SIDE = {"leftController": "left", "rightController": "right"}
+# 构型名 → 对应的 teleop.yaml home 配置键
+MOUNT_HOME_KEYS = {
+    "single_side": "q_home",
+    "single_upright": "single_q_home",
+    "dual_side": "q_home",
+    "dual_upright": "single_q_home",
+}
 
 # 兼容配置键（实际 trigger 边沿状态机已迁至独立 effector_node.py）
 TRIGGER_THRESHOLD = 0.5
@@ -191,6 +199,107 @@ class TeleopBridge:
         self._last_headset_ts_ms = None
         self._recenter_prev = None
 
+    def handle_runtime_command(self, request):
+        """运行态热更新入口（主事件循环线程调用，避免 PyBullet 跨线程竞争）。"""
+        if not isinstance(request, dict):
+            return {"ok": False, "code": "BadRequest", "error": "运行态请求必须是 JSON 对象"}
+        action = str(request.get("action") or "").strip()
+        if action == "get_state":
+            state = {"ok": True}
+            if hasattr(self._sim, "mount"):
+                state["mount"] = self._sim.mount()
+            if hasattr(self._sim, "home_key"):
+                state["home_key"] = self._sim.home_key()
+            if hasattr(self._sim, "active_home"):
+                state["home_pose"] = self._sim.active_home()
+            if hasattr(self._sim, "tcp_offset"):
+                state["tcp_offset"] = self._sim.tcp_offset()
+            if hasattr(self._sim, "joint_limits"):
+                limits = self._sim.joint_limits()
+                if limits is not None:
+                    state["q_min"], state["q_max"] = limits
+            return state
+        if action == "set_home":
+            raw = request.get("home_pose")
+            if raw is None:
+                raw = request.get("q_home")
+            if raw is None:
+                return {"ok": False, "code": "BadRequest", "error": "set_home 需要 home_pose（7 个弧度值）"}
+            if not hasattr(self._sim, "set_home"):
+                return {"ok": False, "code": "Unsupported", "error": "当前仿真实例不支持热更新 home_pose"}
+            actual_mount = self._sim.mount() if hasattr(self._sim, "mount") else None
+            actual_key = self._sim.home_key() if hasattr(self._sim, "home_key") else None
+            if actual_key is None and actual_mount in MOUNT_HOME_KEYS:
+                actual_key = MOUNT_HOME_KEYS[actual_mount]
+            req_mount = request.get("mount")
+            if req_mount is not None:
+                req_mount = str(req_mount).strip()
+                if req_mount not in MOUNT_HOME_KEYS:
+                    return {
+                        "ok": False,
+                        "code": "BadRequest",
+                        "error": f"未知 mount：{req_mount!r}",
+                    }
+                if actual_mount is not None and req_mount != actual_mount:
+                    return {
+                        "ok": False,
+                        "code": "MountMismatch",
+                        "error": f"请求构型 {req_mount} 与运行中 teleop 构型 {actual_mount} 不一致",
+                    }
+                if (
+                    actual_mount is None
+                    and actual_key is not None
+                    and MOUNT_HOME_KEYS[req_mount] != actual_key
+                ):
+                    return {
+                        "ok": False,
+                        "code": "MountMismatch",
+                        "error": f"请求构型 {req_mount} 与运行中 teleop home_key={actual_key} 不一致",
+                    }
+            req_key = request.get("home_key")
+            if req_key is not None:
+                req_key = str(req_key).strip()
+                if req_key not in ("q_home", "single_q_home"):
+                    return {
+                        "ok": False,
+                        "code": "BadRequest",
+                        "error": f"未知 home_key：{req_key!r}",
+                    }
+                if actual_key is not None and req_key != actual_key:
+                    return {
+                        "ok": False,
+                        "code": "MountMismatch",
+                        "error": f"请求 home_key={req_key} 与运行中 teleop {actual_key} 不一致",
+                    }
+            try:
+                updated = self._sim.set_home(raw)
+            except HomeOutOfRangeError as exc:
+                return {"ok": False, "code": "OutOfRange", "error": str(exc)}
+            except (TypeError, ValueError) as exc:
+                return {"ok": False, "code": "BadRequest", "error": str(exc)}
+            reply = {
+                "ok": True,
+                "home_key": actual_key if actual_key is not None else "q_home",
+                "home_pose": updated,
+            }
+            if actual_mount is not None:
+                reply["mount"] = actual_mount
+            return reply
+        if action == "set_tcp_offset":
+            raw = request.get("tcp_offset")
+            if raw is None:
+                return {"ok": False, "code": "BadRequest", "error": "set_tcp_offset 需要 tcp_offset（3 个米值）"}
+            if not hasattr(self._sim, "set_tcp_offset"):
+                return {"ok": False, "code": "Unsupported", "error": "当前仿真实例不支持热更新 tcp_offset"}
+            try:
+                updated = self._sim.set_tcp_offset(raw)
+            except RuntimeError as exc:
+                return {"ok": False, "code": "Busy", "error": str(exc)}
+            except (TypeError, ValueError) as exc:
+                return {"ok": False, "code": "BadRequest", "error": str(exc)}
+            return {"ok": True, "tcp_offset": updated}
+        return {"ok": False, "code": "UnknownAction", "error": f"未知运行态动作：{action or '(空)'}"}
+
     def _apply_real_limits(self, side, arm, state):
         lower, upper = state.get("q_min"), state.get("q_max")
         if lower is None and upper is None:
@@ -302,10 +411,14 @@ class TeleopBridge:
                         except ValueError as error:
                             self.hold(side, f"A 回零前实机同步失败: {error}")
                             continue
-                if hasattr(self._sim, "start_homing"):
-                    self._sim.start_homing(side, now)
-                elif hasattr(arm, "start_homing"):
-                    arm.start_homing(now)
+                try:
+                    if hasattr(self._sim, "start_homing"):
+                        self._sim.start_homing(side, now)
+                    elif hasattr(arm, "start_homing"):
+                        arm.start_homing(now)
+                except HomeOutOfRangeError as error:
+                    self.hold(side, f"A 回零被拒绝（home 超限）: {error}")
+                    continue
                 # 本桥发起的回零在按下这一刻已确认过新鲜反馈；回零期间的单拍
                 # 反馈超时不应把它打断（否则要按两下），仅在一直拿不到反馈时由
                 # 主循环的超时保护兜底。
@@ -637,6 +750,48 @@ async def _serve_zenoh(bridge, arm_id, mode, connect, listen, joint_pub=None):
     source.start()
     if joint_pub is not None and source._session is not None:
         joint_pub.set_zenoh_session(source._session)
+    rpc_queryable = None
+    if source._session is not None:
+        def _on_rpc_query(query):
+            try:
+                raw = bytes(query.payload).decode("utf-8") if query.payload is not None else "{}"
+                data = json.loads(raw) if raw.strip() else {}
+            except (ValueError, TypeError, UnicodeDecodeError):
+                data = None
+
+            def _reply(result):
+                try:
+                    query.reply(
+                        query.key_expr,
+                        json.dumps(result, ensure_ascii=False).encode("utf-8"),
+                    )
+                except Exception:
+                    pass
+
+            if loop.is_closed():
+                _reply({"ok": False, "code": "ShuttingDown", "error": "teleop 正在退出"})
+                return
+
+            async def _exec():
+                return bridge.handle_runtime_command(data)
+
+            try:
+                fut = asyncio.run_coroutine_threadsafe(_exec(), loop)
+            except RuntimeError as exc:
+                _reply({"ok": False, "code": "ShuttingDown", "error": str(exc)})
+                return
+
+            def _done(done_fut):
+                try:
+                    _reply(done_fut.result())
+                except Exception as exc:
+                    _reply({"ok": False, "code": type(exc).__name__, "error": str(exc)})
+
+            fut.add_done_callback(_done)
+
+        rpc_queryable = source._session.declare_queryable(
+            teleop_rpc_topic(arm_id), _on_rpc_query
+        )
     print("数据源: 中间层 zenoh 订阅 %s" % source.describe())
     state = {"n": 0}
 
@@ -655,6 +810,11 @@ async def _serve_zenoh(bridge, arm_id, mode, connect, listen, joint_pub=None):
                 pass
     finally:
         bridge.set_input_drain(None)
+        if rpc_queryable is not None:
+            try:
+                rpc_queryable.undeclare()
+            except Exception:
+                pass
         if joint_pub is not None:
             joint_pub.detach_zenoh()
         source.stop()
@@ -729,6 +889,12 @@ def _build_parser():
                     default=argparse.SUPPRESS,
                     help="单臂侧装 = 单左臂（默认开启；左手柄驱动、home/映射取双臂侧装左臂，"
                          "真机走 :9001；传 --no-side 或 --upright 切单臂正装）")
+    ap.add_argument("--q-home", type=float, nargs=7, default=argparse.SUPPRESS,
+                    metavar="Q",
+                    help="侧装（单/双臂）的 home 七关节角（弧度）；覆盖 sim.q_home")
+    ap.add_argument("--single-q-home", type=float, nargs=7,
+                    default=argparse.SUPPRESS, metavar="Q",
+                    help="正装（单/双臂）的 home 七关节角（弧度）；覆盖 sim.single_q_home")
     ap.add_argument("--viewer", choices=["gui", "rviz", "none"], default=argparse.SUPPRESS,
                     help="显示后端：gui=pybullet 窗口（默认）/ rviz=RViz2 / "
                          "none=无窗口（DIRECT，不起 RViz2）")
@@ -830,6 +996,8 @@ _OPTION_PATHS = {
     "dual": "robot.dual",
     "upright": "robot.upright",
     "side": "robot.side",
+    "q_home": "sim.q_home",
+    "single_q_home": "sim.single_q_home",
     "viewer": "robot.viewer",
     "probe": "robot.probe",
     "joint_telemetry": "telemetry.enabled",

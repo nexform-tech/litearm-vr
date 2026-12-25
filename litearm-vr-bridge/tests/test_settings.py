@@ -292,6 +292,86 @@ class ConfigOverridesTest(unittest.TestCase):
         self.assertEqual(cfg.gripper_can, "can1")
         self.assertEqual(cfg.gripper_endpoint, "127.0.0.1:9003")
 
+    def test_home_pose_and_gripper_tcp_offset_schema_and_coerce(self) -> None:
+        self.assertNotIn("teleop.home_pose", settings.BY_PATH)
+        canonical_home = "[-1.57, 0.6, 0.0, -1.7, 0.0, 0.0, 0.0]"
+        canonical_up_home = "[0.1, -0.3, 0.0, -1.9, 0.0, 0.2, 0.0]"
+        for path in ("teleop.q_home", "teleop.single_q_home"):
+            home_spec = settings.BY_PATH[path]
+            self.assertEqual(settings.coerce(home_spec, ""), "")
+            self.assertEqual(
+                settings.coerce(home_spec, "[-1.57, 0.6, 0, -1.7, -0.0, 0, 0]"),
+                canonical_home,
+            )
+            self.assertEqual(
+                settings.coerce(home_spec, "-1.57, 0.6, 0, -1.7, 0, 0, 0"),
+                canonical_home,
+            )
+            self.assertEqual(
+                settings.coerce(home_spec, [-1.57, 0.6, 0, -1.7, 0, 0, 0]),
+                canonical_home,
+            )
+            for bad in ("1,2,3", "nan,0,0,0,0,0,0", "inf,0,0,0,0,0,0", "a,b,c,d,e,f,g", [True, 0, 0, 0, 0, 0, 0]):
+                with self.subTest(path=path, bad_home=bad):
+                    with self.assertRaises(settings.SettingsError):
+                        settings.coerce(home_spec, bad)
+
+        tcp_spec = settings.BY_PATH["effector.gripper_tcp_offset"]
+        canonical_tcp = "[0.0, 0.0, 0.1627]"
+        self.assertEqual(settings.coerce(tcp_spec, ""), "")
+        self.assertEqual(settings.coerce(tcp_spec, "[0, 0, 0.1627]"), canonical_tcp)
+        self.assertEqual(settings.coerce(tcp_spec, "0, 0, 0.1627"), canonical_tcp)
+        self.assertEqual(settings.coerce(tcp_spec, "0 0 0.1627"), canonical_tcp)
+        self.assertEqual(settings.coerce(tcp_spec, [0, 0, 0.1627]), canonical_tcp)
+        for bad in ("0,0", "0,0,nan", "0,0,inf", "0,0,abc", [0, 0, False], {"x": 0}):
+            with self.subTest(bad_tcp=bad):
+                with self.assertRaises(settings.SettingsError):
+                    settings.coerce(tcp_spec, bad)
+
+        entries = {
+            entry["path"]: entry
+            for entry in settings.entries(Config(), {}, {}, {})
+        }
+        self.assertNotIn("teleop.home_pose", entries)
+        for path in ("teleop.q_home", "teleop.single_q_home"):
+            self.assertEqual(entries[path]["kind"], "text")
+            self.assertEqual(entries[path]["apply"], "live")
+            self.assertEqual(entries[path]["value"], "")
+        self.assertEqual(entries["effector.gripper_tcp_offset"]["kind"], "text")
+        self.assertEqual(entries["effector.gripper_tcp_offset"]["apply"], "live")
+        self.assertEqual(entries["effector.gripper_tcp_offset"]["value"], "")
+
+        env = settings.apply_overrides_to_env(
+            {},
+            {
+                "teleop.q_home": canonical_home,
+                "teleop.single_q_home": canonical_up_home,
+                "effector.gripper_tcp_offset": canonical_tcp,
+            },
+        )
+        self.assertEqual(env["TELEOP_Q_HOME"], canonical_home)
+        self.assertEqual(env["TELEOP_SINGLE_Q_HOME"], canonical_up_home)
+        self.assertEqual(env["TELEOP_GRIPPER_TCP_OFFSET"], canonical_tcp)
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "overrides.json"
+            settings.save_overrides(
+                path,
+                {
+                    "teleop.q_home": [-1.57, 0.6, 0, -1.7, 0, 0, 0],
+                    "teleop.single_q_home": [0.1, -0.3, 0, -1.9, 0, 0.2, 0],
+                    "effector.gripper_tcp_offset": [0, 0, 0.1627],
+                },
+            )
+            self.assertEqual(
+                settings.load_overrides(path),
+                {
+                    "teleop.q_home": canonical_home,
+                    "teleop.single_q_home": canonical_up_home,
+                    "effector.gripper_tcp_offset": canonical_tcp,
+                },
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

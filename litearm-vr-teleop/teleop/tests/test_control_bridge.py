@@ -581,6 +581,147 @@ class ControlBridgeTest(unittest.TestCase):
         self.assertEqual(len(keepalives), 1)
         self.assertEqual(keepalives[0]["dq"], [0.0] * 7)
 
+    def test_handle_runtime_command(self):
+        state = {"home": [0.0] * 7, "tcp": [0.0, 0.0, 0.0], "busy": False}
+        q_min = [-2.0, -1.5, -2.0, -2.5, -2.0, -1.5, -1.5]
+        q_max = [2.0, 1.5, 2.0, 0.0, 2.0, 1.5, 1.5]
+        self.sim.mount = lambda: "single_upright"
+        self.sim.home_key = lambda: "single_q_home"
+        self.sim.active_home = lambda: list(state["home"])
+        self.sim.tcp_offset = lambda: list(state["tcp"])
+        self.sim.joint_limits = lambda: (list(q_min), list(q_max))
+
+        def _set_home(q):
+            if len(q) != 7:
+                raise ValueError("need 7")
+            for idx, (val, lo, hi) in enumerate(zip(q, q_min, q_max), start=1):
+                if val < lo or val > hi:
+                    raise _SERVER.HomeOutOfRangeError(f"right J{idx}={val} out of [{lo}, {hi}]")
+            state["home"] = [float(v) for v in q]
+            return list(state["home"])
+
+        def _set_tcp(off):
+            if state["busy"]:
+                raise RuntimeError("busy")
+            if len(off) != 3:
+                raise ValueError("need 3")
+            state["tcp"] = [float(v) for v in off]
+            return list(state["tcp"])
+
+        self.sim.set_home = _set_home
+        self.sim.set_tcp_offset = _set_tcp
+
+        got = self.bridge.handle_runtime_command({"action": "get_state"})
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["mount"], "single_upright")
+        self.assertEqual(got["home_key"], "single_q_home")
+        self.assertEqual(got["tcp_offset"], [0.0, 0.0, 0.0])
+        self.assertEqual(got["q_min"], q_min)
+        self.assertEqual(got["q_max"], q_max)
+
+        res_home = self.bridge.handle_runtime_command(
+            {
+                "action": "set_home",
+                "mount": "single_upright",
+                "home_key": "single_q_home",
+                "home_pose": [0.1, 0.2, 0.3, -1.2, 0.0, 0.1, 0.0],
+            }
+        )
+        self.assertTrue(res_home["ok"])
+        self.assertEqual(res_home["mount"], "single_upright")
+        self.assertEqual(res_home["home_key"], "single_q_home")
+        self.assertEqual(res_home["home_pose"], [0.1, 0.2, 0.3, -1.2, 0.0, 0.1, 0.0])
+
+        oor_home = self.bridge.handle_runtime_command(
+            {
+                "action": "set_home",
+                "mount": "single_upright",
+                "home_pose": [0.1, 0.2, 0.3, 0.5, 0.0, 0.1, 0.0],
+            }
+        )
+        self.assertFalse(oor_home["ok"])
+        self.assertEqual(oor_home["code"], "OutOfRange")
+        self.assertIn("J4", oor_home["error"])
+        self.assertEqual(state["home"], [0.1, 0.2, 0.3, -1.2, 0.0, 0.1, 0.0])
+
+        bad_mount = self.bridge.handle_runtime_command(
+            {
+                "action": "set_home",
+                "mount": "single_side",
+                "home_pose": [0.9] * 7,
+            }
+        )
+        self.assertFalse(bad_mount["ok"])
+        self.assertEqual(bad_mount["code"], "MountMismatch")
+        self.assertEqual(state["home"], [0.1, 0.2, 0.3, -1.2, 0.0, 0.1, 0.0])
+
+        bad_key = self.bridge.handle_runtime_command(
+            {
+                "action": "set_home",
+                "home_key": "q_home",
+                "home_pose": [0.9] * 7,
+            }
+        )
+        self.assertFalse(bad_key["ok"])
+        self.assertEqual(bad_key["code"], "MountMismatch")
+        self.assertEqual(state["home"], [0.1, 0.2, 0.3, -1.2, 0.0, 0.1, 0.0])
+
+        unknown_mount = self.bridge.handle_runtime_command(
+            {
+                "action": "set_home",
+                "mount": "bogus",
+                "home_pose": [0.9] * 7,
+            }
+        )
+        self.assertFalse(unknown_mount["ok"])
+        self.assertEqual(unknown_mount["code"], "BadRequest")
+
+        unknown_key = self.bridge.handle_runtime_command(
+            {
+                "action": "set_home",
+                "home_key": "bogus",
+                "home_pose": [0.9] * 7,
+            }
+        )
+        self.assertFalse(unknown_key["ok"])
+        self.assertEqual(unknown_key["code"], "BadRequest")
+
+        bad_home = self.bridge.handle_runtime_command(
+            {"action": "set_home", "home_pose": [0.1, 0.2]}
+        )
+        self.assertFalse(bad_home["ok"])
+        self.assertEqual(bad_home["code"], "BadRequest")
+
+        res_tcp = self.bridge.handle_runtime_command(
+            {"action": "set_tcp_offset", "tcp_offset": [0.0, 0.0, 0.1627]}
+        )
+        self.assertTrue(res_tcp["ok"])
+        self.assertEqual(res_tcp["tcp_offset"], [0.0, 0.0, 0.1627])
+
+        state["busy"] = True
+        busy_tcp = self.bridge.handle_runtime_command(
+            {"action": "set_tcp_offset", "tcp_offset": [0.0, 0.0, 0.2]}
+        )
+        self.assertFalse(busy_tcp["ok"])
+        self.assertEqual(busy_tcp["code"], "Busy")
+
+        self.assertEqual(
+            self.bridge.handle_runtime_command("bad")["code"], "BadRequest"
+        )
+        self.assertEqual(
+            self.bridge.handle_runtime_command({"action": "nope"})["code"], "UnknownAction"
+        )
+
+    def test_a_button_out_of_range_holds_without_clearing_block(self):
+        def _fail_homing(side, now=None):
+            raise _SERVER.HomeOutOfRangeError("right J4=0.5 rad 不在允许范围 [-2.5, 0.0]")
+
+        self.sim.start_homing = _fail_homing
+        self.bridge.handle_frame(frame(grip=False, a_button=True))
+        self.assertTrue(self.bridge._blocked["right"])
+        self.assertFalse(self.bridge._homing_by_bridge["right"])
+        self.assertIn("home 超限", self.sim.arm._hold_reason or "")
+
 
 if __name__ == "__main__":
     unittest.main()
