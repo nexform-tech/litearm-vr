@@ -54,11 +54,19 @@ class AnchoredPoseTarget:
     FAST_ALPHA_CAP = 0.72
 
     def __init__(self, tuning, translation_remap, axis_remap, rotation_signs,
-                 control_frame="tool"):
+                 control_frame="tool", base_orientation=None):
         if control_frame not in ("tool", "base_link"):
             raise ValueError("control_frame must be tool or base_link")
         self.control_frame = control_frame
+        # translation_remap maps hand-frame axes to the ARM BASE LINK frame
+        # (columns = base_link axes, rows = hand axes), so rel_t = T^T @ dh is a
+        # base_link-frame displacement. base_orientation is that base_link's
+        # rotation in the robot world frame; it converts base_link deltas to the
+        # world frame in which tcp_p0 and the IK target live.
         self.translation = _finite(translation_remap, (3, 3), "translation_remap").T
+        self.base_orientation = (
+            np.eye(3) if base_orientation is None else
+            _orthogonal(base_orientation, "base_orientation", proper=True))
         axis = _orthogonal(axis_remap, "axis_remap")
         signs = _finite(rotation_signs, (3,), "rotation_signs")
         sign_rotation = _orthogonal(np.diag(signs), "rotation_signs", proper=True)
@@ -132,9 +140,16 @@ class AnchoredPoseTarget:
         relative = (self.hand_R0.T @ hr if self.control_frame == "tool"
                     else hr @ self.hand_R0.T)
         mapped = self.rotation_map @ relative @ self.rotation_map.T
-        self._raw_p = self.tcp_p0 + self.translation @ (hp - self.hand_p0)
-        self._raw_R = (self.tcp_R0 @ mapped if self.control_frame == "tool"
-                       else mapped @ self.tcp_R0)
+        # Translation: hand delta -> base_link frame (T^T) -> world frame (R_base).
+        rel_base = self.translation @ (hp - self.hand_p0)
+        self._raw_p = self.tcp_p0 + self.base_orientation @ rel_base
+        # tool: mapped is in TCP-local axes -> right-multiply.
+        # base_link: mapped is in base_link axes; conjugate by the base_link's
+        # world orientation so the left-multiplied rotation acts about those axes.
+        self._raw_R = (
+            self.tcp_R0 @ mapped if self.control_frame == "tool"
+            else (self.base_orientation @ mapped @ self.base_orientation.T
+                  @ self.tcp_R0))
         self._last_sample = now
         if self.alpha < 1. and dt_sample > 1e-6:
             if dt_sample <= 0.25:
