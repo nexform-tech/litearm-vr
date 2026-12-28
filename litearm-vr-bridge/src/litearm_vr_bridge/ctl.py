@@ -153,8 +153,15 @@ async def ctl_down(cfg: Config, timeout_s: float) -> Result:
             )
 
             snap_procs = (baseline or {}).get("processes") or {}
+            follow_names: list[str] = []
+            for pname in (
+                *cfg.follow_process_names(),
+                *(k for k in snap_procs if k == "follow_server" or k.startswith("follow_server_")),
+            ):
+                if pname not in follow_names:
+                    follow_names.append(pname)
             # 停的顺序：先独立末端节点与 teleop，再夹爪服务与跟随服务，最后汇总
-            for name in ("effector", "teleop", "gripper_server", "follow_server", "status_aggregator"):
+            for name in ("effector", "teleop", "gripper_server", *follow_names, "status_aggregator"):
                 if name not in cfg.processes and snap_procs.get(name) in (None, "unknown", "stopped"):
                     continue
                 await ws.send(

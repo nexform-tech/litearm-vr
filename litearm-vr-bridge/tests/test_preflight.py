@@ -667,6 +667,45 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(check.status, FAIL)
         self.assertIn("19101", check.detail)
 
+    def test_dual_mount_checks_both_follow_servers_and_duplicate_serial(self) -> None:
+        right_serial = self.root / "ttyACM1"
+        right_serial.write_text("", encoding="utf-8")
+        checks = self.run_checks(
+            TELEOP_DUAL="1",
+            FOLLOW_SERVER_RIGHT_SERIAL=str(right_serial),
+        )
+        self.assertEqual(find(checks, "process:follow_server_armA").status, OK)
+        self.assertEqual(find(checks, "process:follow_server_armB").status, OK)
+        hw = find(checks, "hardware")
+        self.assertEqual(hw.status, OK)
+        self.assertIn("follow_server_armA", hw.detail)
+        self.assertIn("follow_server_armB", hw.detail)
+
+        links = find(checks, "link_targets")
+        self.assertIn("127.0.0.1:9001", links.detail)
+        self.assertIn("127.0.0.1:9002", links.detail)
+        real_arm = find(checks, "real_arm")
+        self.assertIn("left=127.0.0.1:9001", real_arm.detail)
+        self.assertIn("right=127.0.0.1:9002", real_arm.detail)
+
+        # Duplicate serial across left and right fails hardware check.
+        dup_checks = self.run_checks(
+            TELEOP_DUAL="1",
+            FOLLOW_SERVER_RIGHT_SERIAL=str(self.device),
+        )
+        dup_hw = find(dup_checks, "hardware")
+        self.assertEqual(dup_hw.status, FAIL)
+        self.assertIn("共用", dup_hw.detail)
+
+        # Missing right serial fails hardware check.
+        miss_checks = self.run_checks(
+            TELEOP_DUAL="1",
+            FOLLOW_SERVER_RIGHT_SERIAL=str(self.root / "missing_ttyACM1"),
+        )
+        miss_hw = find(miss_checks, "hardware")
+        self.assertEqual(miss_hw.status, FAIL)
+        self.assertIn("follow_server_armB", miss_hw.detail)
+
 
 if __name__ == "__main__":
     unittest.main()

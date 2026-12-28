@@ -570,18 +570,35 @@ def _check_bridge_port(cfg: Config, world: Probes) -> Check:
     )
 
 
+def _follow_specs(cfg: Config) -> list[tuple[str, ProcessSpec]]:
+    out: list[tuple[str, ProcessSpec]] = []
+    for name in cfg.follow_process_names():
+        spec = cfg.processes.get(name)
+        if spec is not None:
+            out.append((name, spec))
+    if not out and "follow_server" in cfg.processes:
+        out.append(("follow_server", cfg.processes["follow_server"]))
+    return out
+
+
 def _check_link_targets(cfg: Config, world: Probes) -> Check:
+    arms = cfg.resolved_arms()
+    targets: list[tuple[str, str, int]] = [("teleop", cfg.teleop_host, cfg.teleop_port)]
+    if len(arms) <= 1:
+        targets.append(("follow_server", cfg.follow_host, cfg.follow_port))
+        endpoints = f"{cfg.teleop_endpoint} / {cfg.follow_endpoint}"
+    else:
+        for arm in arms:
+            targets.append((arm.process_name, arm.follow_host, arm.follow_port))
+        endpoints = " / ".join([cfg.teleop_endpoint, *(arm.follow_endpoint for arm in arms)])
     parts: list[str] = []
     missing: list[str] = []
-    for label, host, port in (
-        ("teleop", cfg.teleop_host, cfg.teleop_port),
-        ("follow_server", cfg.follow_host, cfg.follow_port),
-    ):
+    for label, host, port in targets:
         alive = world.connect_ok(host, port)
         parts.append(f"{label} {'在监听' if alive else '未监听'}")
         if not alive:
             missing.append(label)
-    detail = f"{cfg.teleop_endpoint} / {cfg.follow_endpoint}：" + "，".join(parts)
+    detail = f"{endpoints}：" + "，".join(parts)
     if not missing:
         return Check("link_targets", OK, detail)
     return Check(
@@ -705,43 +722,89 @@ def _check_flag_contract(name: str, spec: ProcessSpec, *, script: str | None = N
     return Check(label, OK, f"我们传的 {len(passed)} 个参数，脚本都认（{' '.join(passed)}）")
 
 
-def _check_hardware(cfg: Config) -> Check:
-    spec = cfg.processes.get("follow_server")
-    if spec is None:
-        return Check("hardware", INFO, "未托管 follow_server，跳过串口/CAN 检查")
-    argv = list(spec.argv)
+def _check_single_hardware(spec: ProcessSpec) -> tuple[str, str, str | None, str | None]:
+    """返回 `(status, detail, hint, device_key)`。"""
     variant = _follow_variant(spec)
-
     if variant == "sdk":
         iface = option_value(spec.argv, "--iface") or "can0"
         sysfs = Path("/sys/class/net") / iface
         if not sysfs.exists():
-            return Check(
-                "hardware", FAIL, f"CAN 网卡 {iface} 不存在",
+            return (
+                FAIL,
+                f"CAN 网卡 {iface} 不存在",
                 f"接上 CAN 盒后：sudo ip link set {iface} up type can bitrate 1000000",
+                iface,
             )
         try:
             state = (sysfs / "operstate").read_text(encoding="utf-8").strip()
         except OSError as exc:
-            return Check("hardware", WARN, f"CAN 网卡 {iface} 状态读不出来：{exc}")
+            return WARN, f"CAN 网卡 {iface} 状态读不出来：{exc}", None, iface
         if state == "up":
-            return Check("hardware", OK, f"CAN {iface} 已 up")
-        return Check("hardware", FAIL, f"CAN {iface} 存在但状态是 {state}",
-                     f"sudo ip link set {iface} up type can bitrate 1000000")
+            return OK, f"CAN {iface} 已 up", None, iface
+        return (
+            FAIL,
+            f"CAN {iface} 存在但状态是 {state}",
+            f"sudo ip link set {iface} up type can bitrate 1000000",
+            iface,
+        )
 
     if variant == "stm32":
         device = option_value(spec.argv, "--port") or "/dev/ttyACM0"
         if not os.path.exists(device):
-            return Check(
-                "hardware", FAIL, f"串口 {device} 不存在",
+            return (
+                FAIL,
+                f"串口 {device} 不存在",
                 "检查 STM32 是否上电、USB 是否插好；或改 FOLLOW_SERVER_SERIAL",
+                device,
             )
         if not os.access(device, os.R_OK | os.W_OK):
-            return Check("hardware", FAIL, f"串口 {device} 不可读写",
-                         "把运行用户加进 dialout 组：sudo usermod -aG dialout $USER")
-        return Check("hardware", OK, f"串口 {device} 可读写")
+            return (
+                FAIL,
+                f"串口 {device} 不可读写",
+                "把运行用户加进 dialout 组：sudo usermod -aG dialout $USER",
+                device,
+            )
+        return OK, f"串口 {device} 可读写", None, device
 
-    return Check("hardware", INFO, "跟随服务是自定义命令（认不出哪一版），跳过硬件检查")
+    return INFO, "跟随服务是自定义命令（认不出哪一版），跳过硬件检查", None, None
+
+
+def _check_hardware(cfg: Config) -> Check:
+    specs = _follow_specs(cfg)
+    if not specs:
+        return Check("hardware", INFO, "未托管 follow_server，跳过串口/CAN 检查")
+    if len(specs) == 1:
+        status, detail, hint, _ = _check_single_hardware(specs[0][1])
+        return Check("hardware", status, detail, hint)
+
+    results: list[tuple[str, str, str, str | None]] = []
+    seen_devices: dict[str, str] = {}
+    duplicates: list[str] = []
+    for name, spec in specs:
+        status, detail, hint, dev = _check_single_hardware(spec)
+        results.append((name, status, detail, hint))
+        if dev:
+            prev = seen_devices.get(dev)
+            if prev is not None:
+                duplicates.append(f"{prev} 与 {name} 共用了 {dev}")
+            else:
+                seen_devices[dev] = name
+
+    details = [f"{name}: {detail}" for name, _, detail, _ in results]
+    if duplicates:
+        details.extend(duplicates)
+        return Check(
+            "hardware",
+            FAIL,
+            "；".join(details),
+            "双臂不能共用同一个串口/CAN 口：分别设置 FOLLOW_SERVER_SERIAL 与 FOLLOW_SERVER_RIGHT_SERIAL（或 arms.set）",
+        )
+    worst = min(
+        (status for _, status, _, _ in results),
+        key=lambda st: _LEVEL.get(st, 3),
+    )
+    hints = [hint for _, status, _, hint in results if status == worst and hint]
+    return Check("hardware", worst, "；".join(details), hints[0] if hints else None)
 
 
 def _check_follow_tools(cfg: Config, world: Probes, env: dict[str, str]) -> Check:
@@ -752,10 +815,10 @@ def _check_follow_tools(cfg: Config, world: Probes, env: dict[str, str]) -> Chec
     PYTHONPATH；否则退回“python3 已 pip 安装”那条路。这里**照同一套顺序验证**，
     只在预检里用，不参与启动。
     """
-    spec = cfg.processes.get("follow_server")
-    if spec is None:
+    specs = _follow_specs(cfg)
+    if not specs:
         return Check("follow_tools", INFO, "未托管 follow_server，跳过")
-    if _follow_variant(spec) != "stm32":
+    if not any(_follow_variant(spec) == "stm32" for _, spec in specs):
         return Check("follow_tools", INFO, "非 stm32 版跟随服务，不需要 litearm SDK")
 
     candidates: list[Path] = []
@@ -876,7 +939,12 @@ def _check_real_arm(cfg: Config) -> Check:
     if not cfg.real_arm:
         return Check("real_arm", INFO, "teleop 只跑仿真，不会碰真机")
     argv = spec.argv
-    target = option_value(argv, "--real-left") or option_value(argv, "--real-right") or cfg.follow_endpoint
+    left = option_value(argv, "--real-left")
+    right = option_value(argv, "--real-right")
+    if left and right:
+        target = f"left={left}, right={right}"
+    else:
+        target = left or right or cfg.follow_endpoint
     return Check(
         "real_arm", WARN, f"teleop 接真机：--real → {target}",
         "按住 grip 将以当前关节姿态锚定并驱动真机（A 键回零）；确认已上电、工作区无人、急停在手",
@@ -993,9 +1061,10 @@ def _check_recording(cfg: Config, world: Probes) -> list[Check]:
             )
         ]
 
+    follow_specs = _follow_specs(cfg)
     if (
         "teleop" in cfg.processes
-        and "follow_server" in cfg.processes
+        and follow_specs
         and (t_host, t_port) == (f_host, f_port)
     ):
         return [
@@ -1061,19 +1130,20 @@ def _check_recording(cfg: Config, world: Probes) -> list[Check]:
         if t_flags.status == WARN:
             warnings.append(t_flags.detail)
 
-    follow_spec = cfg.processes.get("follow_server")
-    if follow_spec is not None and follow_spec.kind in (
-        KIND_FOLLOW_STM32,
-        KIND_FOLLOW_SDK,
-    ):
+    arms_by_proc = {arm.process_name: arm for arm in cfg.resolved_arms()}
+    for fname, follow_spec in follow_specs:
+        if follow_spec.kind not in (KIND_FOLLOW_STM32, KIND_FOLLOW_SDK):
+            continue
+        arm_cfg = arms_by_proc.get(fname)
         f_argv, _, _ = with_follow_telemetry(
             follow_spec,
             cfg.follow_telemetry_tcp,
-            arm_side=cfg.arm_side,
-            arm_id=cfg.zenoh_arm_id,
+            arm_side=(arm_cfg.side if arm_cfg is not None else cfg.arm_side),
+            arm_id=(arm_cfg.arm_id if arm_cfg is not None else cfg.zenoh_arm_id),
         )
         f_flags = _check_flag_contract(
-            "follow_telemetry", replace(follow_spec, argv=f_argv)
+            f"{fname}_telemetry" if len(follow_specs) > 1 else "follow_telemetry",
+            replace(follow_spec, argv=f_argv),
         )
         if f_flags.status == WARN:
             warnings.append(f_flags.detail)

@@ -346,6 +346,90 @@ class ManifestTest(unittest.TestCase):
         with self.assertRaises(ManifestError):
             manifest.save()
 
+    def test_dual_mount_loads_both_arms_saves_and_rewrites_processes(self) -> None:
+        dual_cfg = Config(
+            zenoh_arm_id="armA",
+            zenoh_right_arm_id="armB",
+            teleop_mount="dual_side",
+            arm_side="",
+            follow_mode="stm32",
+            follow_serial="/dev/ttyACM0",
+            follow_right_serial="/dev/ttyACM1",
+            follow_host="127.0.0.1",
+            follow_port=9001,
+            follow_right_host="127.0.0.1",
+            follow_right_port=9002,
+            manifest_path=self.path,
+            processes={
+                "follow_server_armA": ProcessSpec(
+                    name="follow_server_armA",
+                    argv=("bash", "run_stm32_server.sh", "--host", "127.0.0.1",
+                          "--tcp-port", "9001", "--mode", "jf", "--port", "/dev/ttyACM0"),
+                    kind=KIND_FOLLOW_STM32,
+                ),
+                "follow_server_armB": ProcessSpec(
+                    name="follow_server_armB",
+                    argv=("bash", "run_stm32_server.sh", "--host", "127.0.0.1",
+                          "--tcp-port", "9002", "--mode", "jf", "--port", "/dev/ttyACM1"),
+                    kind=KIND_FOLLOW_STM32,
+                ),
+                "status_aggregator": ProcessSpec(
+                    name="status_aggregator",
+                    argv=(
+                        "bash", "run_status_aggregator.sh",
+                        "--arm", "armA=/dev/ttyACM0@127.0.0.1:9001",
+                        "--arm", "armB=/dev/ttyACM1@127.0.0.1:9002",
+                        "--gripper", "none",
+                    ),
+                    kind=KIND_AGGREGATOR,
+                ),
+            },
+        )
+        manifest = Manifest.load(dual_cfg)
+        self.assertEqual(manifest.arm_ids, ("armA", "armB"))
+        self.assertEqual(manifest.record("armA").side, "left")
+        self.assertEqual(manifest.record("armB").side, "right")
+        self.assertEqual(manifest.record("armA").device, "/dev/ttyACM0")
+        self.assertEqual(manifest.record("armB").device, "/dev/ttyACM1")
+
+        # Reject duplicate serial across armA and armB
+        with self.assertRaises(ManifestError):
+            manifest.prepare({"armB": "/dev/ttyACM0"}, {})
+
+        # Update both arms, save, reload, and rewrite processes
+        changed, prepared = manifest.prepare(
+            {"armA": "/dev/ttyUSB0", "armB": "/dev/ttyUSB1"}, {}
+        )
+        self.assertEqual(changed, ["armA", "armB"])
+        manifest.save(prepared)
+        manifest.commit(prepared)
+
+        reloaded = Manifest.load(dual_cfg)
+        self.assertEqual(reloaded.record("armA").device, "/dev/ttyUSB0")
+        self.assertEqual(reloaded.record("armB").device, "/dev/ttyUSB1")
+        self.assertEqual(reloaded.record("armA").side, "left")
+        self.assertEqual(reloaded.record("armB").side, "right")
+
+        view = {item["arm_id"]: item for item in reloaded.view(dual_cfg)}
+        self.assertEqual(view["armA"]["follow"], "127.0.0.1:9001")
+        self.assertEqual(view["armB"]["follow"], "127.0.0.1:9002")
+
+        specs = reloaded.apply_to_processes(dual_cfg)
+        fa = specs["follow_server_armA"].argv
+        fb = specs["follow_server_armB"].argv
+        self.assertEqual(fa[fa.index("--port") + 1], "/dev/ttyUSB0")
+        self.assertEqual(fb[fb.index("--port") + 1], "/dev/ttyUSB1")
+
+        agg = specs["status_aggregator"].argv
+        arm_vals = [agg[i + 1] for i, tok in enumerate(agg) if tok == "--arm"]
+        self.assertEqual(
+            arm_vals,
+            [
+                "armA=/dev/ttyUSB0@127.0.0.1:9001",
+                "armB=/dev/ttyUSB1@127.0.0.1:9002",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

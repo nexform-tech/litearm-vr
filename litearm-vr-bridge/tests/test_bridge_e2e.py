@@ -268,7 +268,13 @@ class ForwardingTest(unittest.IsolatedAsyncioTestCase):
             async with connect(stack.headset_url()) as headset:
                 for _ in range(3):
                     await headset.send(frame(True))
-                snap = await read_snapshot(status, lambda s: s["headset"]["frames"] >= 3)
+                snap = await read_snapshot(
+                    status,
+                    lambda s: (
+                        s["headset"]["frames"] >= 3
+                        and s["headset"]["frames_forwarded"] + s["headset"]["frames_dropped"] >= 3
+                    ),
+                )
                 self.assertFalse(snap["bridge"]["teleop_connected"])
                 self.assertEqual(snap["headset"]["frames_dropped"], 3)
                 self.assertTrue(snap["headset"]["online"])  # 头显照常在推
@@ -1864,6 +1870,212 @@ class RuntimeHomeAndTcpOffsetTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(live_state["tcp"], [0.0, 0.0, 0.0])
                 finally:
                     queryable.undeclare()
+
+
+class DualArmBridgeE2ETest(unittest.IsolatedAsyncioTestCase):
+    async def test_dual_arm_publishes_both_status_routes_rpc_and_controls_both_follows(self) -> None:
+        follow_a = FakeFollowServer()
+        follow_b = FakeFollowServer()
+        await follow_a.start()
+        await follow_b.start()
+        tmp = tempfile.TemporaryDirectory()
+        root = Path(tmp.name)
+        manifest_path = root / "arms.json"
+        z_ep = zenoh_endpoint(free_port())
+
+        proc_a = ProcessSpec(
+            name="follow_server_armA",
+            argv=("bash", "run_stm32_server.sh", "--host", "127.0.0.1",
+                  "--tcp-port", str(follow_a.port), "--mode", "jf", "--port", "/dev/ttyACM0"),
+            kind=KIND_FOLLOW_STM32,
+        )
+        proc_b = ProcessSpec(
+            name="follow_server_armB",
+            argv=("bash", "run_stm32_server.sh", "--host", "127.0.0.1",
+                  "--tcp-port", str(follow_b.port), "--mode", "jf", "--port", "/dev/ttyACM1"),
+            kind=KIND_FOLLOW_STM32,
+        )
+        cfg = Config(
+            bridge_host="127.0.0.1",
+            bridge_port=free_port(),
+            zenoh_arm_id="armA",
+            zenoh_right_arm_id="armB",
+            zenoh_listen_endpoints=(z_ep,),
+            teleop_mount="dual_side",
+            arm_side="",
+            follow_host="127.0.0.1",
+            follow_port=follow_a.port,
+            follow_right_host="127.0.0.1",
+            follow_right_port=follow_b.port,
+            follow_serial="/dev/ttyACM0",
+            follow_right_serial="/dev/ttyACM1",
+            status_hz=50.0,
+            ping_hz=20.0,
+            frame_warn_ms=100.0,
+            frame_fallback_ms=220.0,
+            event_ttl_ms=10_000.0,
+            manifest_path=manifest_path,
+            processes={
+                "follow_server_armA": proc_a,
+                "follow_server_armB": proc_b,
+            },
+            process_log_dir=root / "logs",
+        )
+        bridge = Bridge(cfg)
+        teleop = FakeTeleop(z_ep, frame_topic("armA"))
+        watcher_a = StatusWatcher(z_ep, status_topic("armA"), rpc_topic("armA"))
+        watcher_b = StatusWatcher(z_ep, status_topic("armB"), rpc_topic("armB"))
+        await bridge.start()
+        await watcher_a.start()
+        await watcher_b.start()
+        await teleop.start()
+        try:
+            await wait_for(lambda: bridge.forwarder.subscribed, timeout=5.0)
+
+            # Both follow servers get pinged and report distinct arm snapshots.
+            await wait_for(
+                lambda: "ping" in follow_a.commands and "ping" in follow_b.commands,
+                timeout=3.0,
+            )
+            snap_a = await read_snapshot(
+                watcher_a,
+                lambda s: s.get("arm_id") == "armA" and s.get("arm", {}).get("connected"),
+                timeout=3.0,
+            )
+            snap_b = await read_snapshot(
+                watcher_b,
+                lambda s: s.get("arm_id") == "armB" and s.get("arm", {}).get("connected"),
+                timeout=3.0,
+            )
+            self.assertEqual(snap_a["arm"]["side"], "left")
+            self.assertEqual(snap_a["arm"]["device"], "/dev/ttyACM0")
+            self.assertEqual(snap_a["arm"]["follow"], f"127.0.0.1:{follow_a.port}")
+            self.assertEqual(snap_a["zenoh"]["arm_ids"], ["armA", "armB"])
+            self.assertEqual(snap_b["arm"]["side"], "right")
+            self.assertEqual(snap_b["arm"]["device"], "/dev/ttyACM1")
+            self.assertEqual(snap_b["arm"]["follow"], f"127.0.0.1:{follow_b.port}")
+            self.assertIn("follow_server_armA", snap_a["processes"])
+            self.assertIn("follow_server_armB", snap_a["processes"])
+
+            # arms.set via armA RPC updates both armA and armB serials and rewrites both specs.
+            dup = await watcher_a.call(
+                {"action": "arms.set", "devices": {"armA": "/dev/ttyUSB0", "armB": "/dev/ttyUSB0"}}
+            )
+            self.assertIsNotNone(dup)
+            self.assertFalse(dup["ok"])
+
+            set_rep = await watcher_a.call(
+                {"action": "arms.set", "devices": {"armA": "/dev/ttyUSB0", "armB": "/dev/ttyUSB1"}}
+            )
+            self.assertIsNotNone(set_rep)
+            self.assertTrue(set_rep["ok"], set_rep)
+            self.assertEqual(sorted(set_rep["result"]["applied"]), ["armA", "armB"])
+            self.assertEqual(
+                bridge.cfg.processes["follow_server_armA"].argv[-1], "/dev/ttyUSB0"
+            )
+            self.assertEqual(
+                bridge.cfg.processes["follow_server_armB"].argv[-1], "/dev/ttyUSB1"
+            )
+
+            # Remove fake non-runnable follow specs so teleop.start drives external FakeFollowServers.
+            bridge.cfg = Config(**{**bridge.cfg.__dict__, "processes": {}})
+            bridge.supervisor.unconfigure("follow_server_armA")
+            bridge.supervisor.unconfigure("follow_server_armB")
+
+            # teleop.start via armA RPC -> start hits BOTH follow servers.
+            start_rep = await watcher_a.call({"action": "teleop.start"})
+            self.assertIsNotNone(start_rep)
+            self.assertTrue(start_rep["ok"], start_rep)
+            self.assertIn("start", follow_a.commands)
+            self.assertIn("start", follow_b.commands)
+
+            # Headset grip engages following (3-frame debounce) -> teleop.stop latches BOTH, estop stops BOTH.
+            async with connect(f"ws://127.0.0.1:{cfg.bridge_port}/") as headset:
+                for _ in range(3):
+                    await headset.send(frame(grip=True))
+                await wait_for(lambda: bridge.governor.following, timeout=3.0)
+
+                # teleop.stop via armA RPC -> latch hits BOTH follow servers.
+                stop_rep = await watcher_a.call({"action": "teleop.stop"})
+                self.assertIsNotNone(stop_rep)
+                self.assertTrue(stop_rep["ok"], stop_rep)
+                self.assertIn("latch", follow_a.commands)
+                self.assertIn("latch", follow_b.commands)
+
+                # estop via armB RPC -> stop hits BOTH follow servers.
+                estop_rep = await watcher_b.call({"action": "estop"})
+                self.assertIsNotNone(estop_rep)
+                self.assertTrue(estop_rep["ok"], estop_rep)
+                self.assertIn("stop", follow_a.commands)
+                self.assertIn("stop", follow_b.commands)
+        finally:
+            await bridge.close()
+            await teleop.stop()
+            await watcher_a.stop()
+            await watcher_b.stop()
+            await follow_a.stop()
+            await follow_b.stop()
+            tmp.cleanup()
+
+    async def test_dual_arm_fallback_hold_retries_only_failed_arm(self) -> None:
+        follow_a = FakeFollowServer()
+        follow_b = FakeFollowServer()
+        await follow_a.start()
+        await follow_b.start()
+        tmp = tempfile.TemporaryDirectory()
+        z_ep = zenoh_endpoint(free_port())
+
+        cfg = Config(
+            bridge_host="127.0.0.1",
+            bridge_port=free_port(),
+            zenoh_arm_id="armA",
+            zenoh_right_arm_id="armB",
+            zenoh_listen_endpoints=(z_ep,),
+            teleop_mount="dual_side",
+            arm_side="",
+            follow_host="127.0.0.1",
+            follow_port=follow_a.port,
+            follow_right_host="127.0.0.1",
+            follow_right_port=follow_b.port,
+            status_hz=50.0,
+            ping_hz=20.0,
+            frame_warn_ms=80.0,
+            frame_fallback_ms=180.0,
+            event_ttl_ms=10_000.0,
+            processes={},
+            process_log_dir=Path(tmp.name),
+        )
+        bridge = Bridge(cfg)
+        await bridge.start()
+        try:
+            async with connect(f"ws://127.0.0.1:{cfg.bridge_port}/") as headset:
+                for _ in range(3):
+                    await headset.send(frame(grip=True))
+                await wait_for(lambda: bridge.governor.following, timeout=3.0)
+                # Make armB drop responses on the first hold while armA accepts it.
+                follow_b.respond = False
+
+            # Stop sending frames -> watchdog fires fallback hold to both arms.
+            await wait_for(
+                lambda: "hold" in follow_a.commands and "hold" in follow_b.commands,
+                timeout=3.0,
+            )
+            await wait_for(lambda: "armA" in bridge._fallback_hold_ok_arms, timeout=3.0)
+            self.assertEqual(bridge._fallback_hold_ok_arms, {"armA"})
+            self.assertFalse(bridge._fallback_hold_ok)
+            holds_a_before = follow_a.count("hold")
+
+            # Recover armB and verify retry only hits armB, not armA.
+            follow_b.respond = True
+            await wait_for(lambda: bridge._fallback_hold_ok, timeout=4.0)
+            self.assertEqual(bridge._fallback_hold_ok_arms, {"armA", "armB"})
+            self.assertEqual(follow_a.count("hold"), holds_a_before)
+            self.assertGreaterEqual(follow_b.count("hold"), 2)
+        finally:
+            await bridge.close()
+            await follow_a.stop()
+            await follow_b.stop()
+            tmp.cleanup()
 
 
 if __name__ == "__main__":

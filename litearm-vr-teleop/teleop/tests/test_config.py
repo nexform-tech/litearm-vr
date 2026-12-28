@@ -408,6 +408,9 @@ def test_vr_source_config():
     # 话题：必须是桥约定里的那条（arm_id 段跟着配置走）
     assert frame_topic(get(cfg, "vr.arm_id")) == "litearm/v4/armA/vr_frame"
     assert teleop_rpc_topic(get(cfg, "vr.arm_id")) == "litearm/v4/armA/vr_teleop_rpc"
+    # 双臂默认真机端口不能指向同一台 follow_server（Issue #75）
+    assert get(cfg, "real.left_addr") == "127.0.0.1:9001"
+    assert get(cfg, "real.right_addr") == "127.0.0.1:9002"
     print("[12] vr.*：source/arm_id/zenoh_mode/zenoh_connect 出厂值 == 代码常量，"
           "listen 出厂为空；话题 = %s" % frame_topic(get(cfg, "vr.arm_id")))
 

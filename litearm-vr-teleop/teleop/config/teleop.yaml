@@ -316,7 +316,7 @@ exact_ik:
 real:
   enabled: false         # true = 启用真机桥接（⚠ 臂会真的动）
   left_addr: 127.0.0.1:9001   # 左臂 arm_follow_server 地址 host:port
-  right_addr: 127.0.0.1:9001  # 右臂 arm_follow_server 地址 host:port
+  right_addr: 127.0.0.1:9002  # 右臂 arm_follow_server 地址 host:port
 
 
 # -----------------------------------------------------------------------------

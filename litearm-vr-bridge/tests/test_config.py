@@ -877,5 +877,116 @@ class ConfigFromEnvTest(unittest.TestCase):
             self.assertEqual(json_env.teleop_tcp_offset, (0.0, 0.0, 0.09))
 
 
+class DualArmConfigTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        for rel in (
+            "submodules/litearm-vr-teleop/teleop/launch",
+            "submodules/litearm-vr-teleop/teleop/scripts",
+            "submodules/litearm-vr-follow",
+        ):
+            (self.root / rel).mkdir(parents=True)
+        (self.root / "submodules/litearm-vr-follow/run_status_aggregator.sh").write_text(
+            "#!/bin/sh\n", encoding="utf-8"
+        )
+
+    def env(self, **over: str) -> dict[str, str]:
+        base = {"BRIDGE_ROOT": str(self.root)}
+        base.update(over)
+        return base
+
+    def test_dual_side_and_dual_upright_supervise_two_follow_servers(self) -> None:
+        for mount in ("dual_side", "dual_upright"):
+            with self.subTest(mount=mount):
+                cfg = Config.from_env(
+                    self.env(TELEOP_ARM_HOST="127.0.0.1:9001"),
+                    overrides={"machine.mount": mount},
+                )
+                self.assertTrue(cfg.is_dual)
+                self.assertEqual(cfg.arm_side, "")
+                self.assertEqual(
+                    cfg.follow_process_names(),
+                    ("follow_server_armA", "follow_server_armB"),
+                )
+                self.assertNotIn("follow_server", cfg.processes)
+                self.assertIn("follow_server_armA", cfg.processes)
+                self.assertIn("follow_server_armB", cfg.processes)
+
+                fa = cfg.processes["follow_server_armA"].argv
+                fb = cfg.processes["follow_server_armB"].argv
+                self.assertEqual(fa[fa.index("--tcp-port") + 1], "9001")
+                self.assertEqual(fa[fa.index("--port") + 1], "/dev/ttyACM0")
+                self.assertEqual(fb[fb.index("--tcp-port") + 1], "9002")
+                self.assertEqual(fb[fb.index("--port") + 1], "/dev/ttyACM1")
+
+                teleop = cfg.processes["teleop"].argv
+                self.assertIn("--real", teleop)
+                self.assertEqual(teleop[teleop.index("--real-left") + 1], "127.0.0.1:9001")
+                self.assertEqual(teleop[teleop.index("--real-right") + 1], "127.0.0.1:9002")
+
+                agg = cfg.processes["status_aggregator"].argv
+                arm_vals = [agg[i + 1] for i, tok in enumerate(agg) if tok == "--arm"]
+                self.assertEqual(
+                    arm_vals,
+                    [
+                        "armA=/dev/ttyACM0@127.0.0.1:9001",
+                        "armB=/dev/ttyACM1@127.0.0.1:9002",
+                    ],
+                )
+
+    def test_dual_mode_respects_custom_right_env_and_sim_only(self) -> None:
+        cfg = Config.from_env(
+            self.env(
+                TELEOP_DUAL="1",
+                FOLLOW_SERVER_MODE="sdk",
+                FOLLOW_SERVER_CAN="can0",
+                FOLLOW_SERVER_RIGHT_CAN="can2",
+                FOLLOW_SERVER_ENDPOINT="127.0.0.1:9101",
+                FOLLOW_SERVER_RIGHT_ENDPOINT="127.0.0.1:9102",
+                ZENOH_ARM_ID="leftArm",
+                ZENOH_RIGHT_ARM_ID="rightArm",
+            )
+        )
+        self.assertEqual(
+            cfg.follow_process_names(),
+            ("follow_server_leftArm", "follow_server_rightArm"),
+        )
+        fa = cfg.processes["follow_server_leftArm"].argv
+        fb = cfg.processes["follow_server_rightArm"].argv
+        self.assertEqual(fa[fa.index("--tcp-port") + 1], "9101")
+        self.assertEqual(fa[fa.index("--iface") + 1], "can0")
+        self.assertEqual(fb[fb.index("--tcp-port") + 1], "9102")
+        self.assertEqual(fb[fb.index("--iface") + 1], "can2")
+
+        teleop = cfg.processes["teleop"].argv
+        self.assertEqual(teleop[teleop.index("--real-left") + 1], "127.0.0.1:9101")
+        self.assertEqual(teleop[teleop.index("--real-right") + 1], "127.0.0.1:9102")
+
+        sim_cfg = Config.from_env(self.env(TELEOP_DUAL="1", TELEOP_REAL="0"))
+        sim_argv = sim_cfg.processes["teleop"].argv
+        self.assertNotIn("--real", sim_argv)
+        self.assertNotIn("--real-left", sim_argv)
+        self.assertNotIn("--real-right", sim_argv)
+
+        # Legacy start.sh env combination: TELEOP_REAL_LEFT=9001 + TELEOP_ARM_HOST=9002
+        legacy_cfg = Config.from_env(
+            self.env(
+                TELEOP_DUAL="1",
+                TELEOP_REAL_LEFT="127.0.0.1:9001",
+                TELEOP_ARM_HOST="127.0.0.1:9005",
+            )
+        )
+        leg_argv = legacy_cfg.processes["teleop"].argv
+        self.assertEqual(leg_argv[leg_argv.index("--real-left") + 1], "127.0.0.1:9001")
+        self.assertEqual(leg_argv[leg_argv.index("--real-right") + 1], "127.0.0.1:9005")
+
+        # Empty FOLLOW_SERVER_CMD disables both managed follow servers in dual mode.
+        unmanaged = Config.from_env(self.env(TELEOP_DUAL="1", FOLLOW_SERVER_CMD=""))
+        self.assertNotIn("follow_server_armA", unmanaged.processes)
+        self.assertNotIn("follow_server_armB", unmanaged.processes)
+
+
 if __name__ == "__main__":
     unittest.main()

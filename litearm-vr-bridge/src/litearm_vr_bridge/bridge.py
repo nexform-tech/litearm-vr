@@ -104,18 +104,34 @@ class Bridge:
         self.session: Any = None
         self.zenoh_error: str | None = None
         self.forwarder = TeleopPublisher(protocol.frame_topic(cfg.zenoh_arm_id))
-        self.follow = FollowClient(cfg.follow_host, cfg.follow_port)
+        arms = cfg.resolved_arms()
+        self.follows: dict[str, FollowClient] = {
+            arm.arm_id: FollowClient(arm.follow_host, arm.follow_port)
+            for arm in arms
+        }
+        self.follow = self.follows[cfg.zenoh_arm_id]
         self.supervisor = ProcessSupervisor(
             cfg.processes,
             log_dir=cfg.process_log_dir,
             on_exit=self._on_process_exit,
+            expected_names=self._expected_process_names(),
         )
+        extra_arms = [
+            (
+                protocol.status_topic(arm.arm_id),
+                protocol.rpc_topic(arm.arm_id),
+                (lambda aid=arm.arm_id: self.snapshot(aid)),
+            )
+            for arm in arms
+            if arm.arm_id != cfg.zenoh_arm_id
+        ]
         self.hub = StudioLink(
             self.snapshot,
             self.handle_action,
             status_topic=protocol.status_topic(cfg.zenoh_arm_id),
             rpc_topic=protocol.rpc_topic(cfg.zenoh_arm_id),
             status_hz=cfg.status_hz,
+            extra_arms=extra_arms,
         )
         # 8765 从今只服务头显；上位机走 zenoh。`/healthz` 留在同一个口上 ——
         # zenoh 挂了的时候它是唯一的带外通道。
@@ -134,6 +150,7 @@ class Bridge:
         self._closing = False
         self._tasks: list[asyncio.Task[None]] = []
         self._fallback_hold_ok = False
+        self._fallback_hold_ok_arms: set[str] = set()
         self._last_hold_try_mono = 0.0
 
         # 会话关节遥测自动录制状态（up.sh --record / teleop.start record=true）
@@ -149,6 +166,33 @@ class Bridge:
         self._gripper_settle_s = 0.4
         self._gripper_enable_timeout_s = 3.0
         self._teleop_rpc_timeout_s = 2.5
+
+    def _follow_process_names(self) -> tuple[str, ...]:
+        return self.cfg.follow_process_names()
+
+    def _is_follow_process(self, name: str) -> bool:
+        return name == "follow_server" or name in self._follow_process_names()
+
+    def _arm_for_process(self, name: str) -> Any | None:
+        arms = self.cfg.resolved_arms()
+        for arm in arms:
+            if arm.process_name == name:
+                return arm
+        if name == "follow_server" and len(arms) == 1:
+            return arms[0]
+        return None
+
+    def _expected_process_names(self) -> tuple[str, ...]:
+        return ("teleop", *self._follow_process_names(), "status_aggregator")
+
+    def _follow_endpoints_summary(self, arm_ids: Iterable[str] | None = None) -> str:
+        arms = self.cfg.resolved_arms()
+        if arm_ids is not None:
+            wanted = set(arm_ids)
+            arms = tuple(a for a in arms if a.arm_id in wanted)
+        if len(arms) == 1:
+            return arms[0].follow_endpoint
+        return "、".join(f"{arm.arm_id}({arm.follow_endpoint})" for arm in arms)
 
     # ── 生命周期 ────────────────────────────────────────────────────────────
     async def start(self) -> None:
@@ -208,7 +252,13 @@ class Bridge:
         # 关之前先把机械臂按住：正在跟随时发一次 latch（尽力而为，别拖太久）
         if self.governor.following:
             try:
-                await asyncio.wait_for(self.follow.latch(), timeout=1.5)
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        *(client.latch() for client in self.follows.values()),
+                        return_exceptions=True,
+                    ),
+                    timeout=1.5,
+                )
                 self._add_event("warn", "shutdown_latch",
                                 "桥退出前下发 latch：机械臂就地持位")
             except Exception as exc:  # noqa: BLE001
@@ -229,10 +279,19 @@ class Bridge:
         await asyncio.to_thread(self.forwarder.stop)
         await asyncio.to_thread(close_session, self.session)
         self.session = None
-        await self.follow.close()
+        await asyncio.gather(
+            *(client.close() for client in self.follows.values()),
+            return_exceptions=True,
+        )
 
         if self.cfg.stop_processes_on_exit:
-            for name in ("effector", "teleop", GRIPPER_SERVER_PROCESS, "follow_server", "status_aggregator"):
+            for name in (
+                "effector",
+                "teleop",
+                GRIPPER_SERVER_PROCESS,
+                *self._follow_process_names(),
+                "status_aggregator",
+            ):
                 if self.supervisor.running(name):
                     try:
                         await self.supervisor.stop(name)
@@ -295,10 +354,13 @@ class Bridge:
     async def _ping_loop(self) -> None:
         while not self._closing:
             started = time.monotonic()
-            try:
-                await self.follow.ping()
-            except Exception as exc:  # noqa: BLE001
-                log.debug("ping 异常：%s", exc)
+            results = await asyncio.gather(
+                *(client.ping() for client in self.follows.values()),
+                return_exceptions=True,
+            )
+            for res in results:
+                if isinstance(res, Exception):
+                    log.debug("ping 异常：%s", res)
             elapsed = time.monotonic() - started
             await asyncio.sleep(max(self.cfg.ping_interval_s - elapsed, 0.05))
 
@@ -325,18 +387,49 @@ class Bridge:
         # 安全路径（掉线兜底）用更短的超时：跟随服务不通时也不能把看门狗按在地上，
         # 否则 tick / 命令泵会被一个 3s 的请求超时堵住。
         timeout_s = 1.0 if command.reason.startswith("no_frame") else None
-        try:
-            reply = await self._send_follow(action, timeout_s=timeout_s)
-        except Exception as exc:  # noqa: BLE001
-            reply = None
-            log.warning("下发 %s 异常：%s", action, exc)
 
-        ok = isinstance(reply, dict) and bool(reply.get("ok"))
-        if action == "hold" and self.governor.fallback_active:
-            self._fallback_hold_ok = ok
-        data = {"action": action, "reason": command.reason, "ok": ok}
-        if isinstance(reply, dict):
-            data["reply"] = reply
+        if len(self.follows) <= 1:
+            try:
+                reply = await self._send_follow(action, timeout_s=timeout_s)
+            except Exception as exc:  # noqa: BLE001
+                reply = None
+                log.warning("下发 %s 异常：%s", action, exc)
+            ok = isinstance(reply, dict) and bool(reply.get("ok"))
+            if action == "hold" and self.governor.fallback_active:
+                self._fallback_hold_ok = ok
+                self._fallback_hold_ok_arms = {self.cfg.zenoh_arm_id} if ok else set()
+            data: dict[str, Any] = {"action": action, "reason": command.reason, "ok": ok}
+            if isinstance(reply, dict):
+                data["reply"] = reply
+            failed_summary = self.cfg.follow_endpoint
+        else:
+            replies = await self._send_follow_all(action, timeout_s=timeout_s)
+            ok_arms = {
+                aid for aid, rep in replies.items()
+                if isinstance(rep, dict) and bool(rep.get("ok"))
+            }
+            failed_arms = [aid for aid in self.follows if aid not in ok_arms]
+            ok = not failed_arms
+            if action == "hold" and self.governor.fallback_active:
+                self._fallback_hold_ok_arms = set(ok_arms)
+                self._fallback_hold_ok = ok
+            data = {
+                "action": action,
+                "reason": command.reason,
+                "ok": ok,
+                "arms": {
+                    aid: {
+                        "ok": aid in ok_arms,
+                        **({"reply": rep} if isinstance(rep, dict) else {}),
+                    }
+                    for aid, rep in replies.items()
+                },
+            }
+            primary_reply = replies.get(self.cfg.zenoh_arm_id)
+            if isinstance(primary_reply, dict):
+                data["reply"] = primary_reply
+            failed_summary = self._follow_endpoints_summary(failed_arms)
+
         level = "info" if ok else "danger"
         code = f"{action}_done" if ok else f"{action}_failed"
         verb = {"hold": "就地保持（不 movej）", "latch": "就地持位",
@@ -344,41 +437,99 @@ class Bridge:
         message = (
             f"{verb}指令已下发（{command.reason}）"
             if ok
-            else f"{verb}指令下发失败（{command.reason}）：跟随服务 {self.cfg.follow_endpoint} 不可达或拒绝"
+            else f"{verb}指令下发失败（{command.reason}）：跟随服务 {failed_summary} 不可达或拒绝"
         )
         self._add_event(level, code, message, data)
         return data
 
     async def _ensure_fallback_hold(self, now_mono: float) -> None:
-        """兜底 hold 没成功就重试（安全动作，直到跟随服务确认）。"""
+        """兜底 hold 没成功就重试（安全动作，直到所有跟随服务确认）。"""
         if not self.governor.fallback_active:
             self._fallback_hold_ok = False
+            self._fallback_hold_ok_arms.clear()
             return
         if self._fallback_hold_ok:
             return
         if now_mono - self._last_hold_try_mono < 1.0:
             return
         self._last_hold_try_mono = now_mono
-        reply = await self._send_follow("hold", timeout_s=1.0)
-        self._fallback_hold_ok = isinstance(reply, dict) and bool(reply.get("ok"))
+        if len(self.follows) <= 1:
+            reply = await self._send_follow("hold", timeout_s=1.0)
+            self._fallback_hold_ok = isinstance(reply, dict) and bool(reply.get("ok"))
+            if self._fallback_hold_ok:
+                self._fallback_hold_ok_arms = {self.cfg.zenoh_arm_id}
+                self._add_event("warn", "fallback_hold_retry",
+                                "兜底 hold 重试成功：机械臂已就地保持", {"reply": reply})
+            else:
+                log.error("兜底 hold 重试失败：跟随服务 %s 无响应", self.cfg.follow_endpoint)
+            return
+
+        pending_arms = [aid for aid in self.follows if aid not in self._fallback_hold_ok_arms]
+        if not pending_arms:
+            self._fallback_hold_ok = True
+            return
+        replies = await self._send_follow_all("hold", timeout_s=1.0, arm_ids=pending_arms)
+        for aid, rep in replies.items():
+            if isinstance(rep, dict) and bool(rep.get("ok")):
+                self._fallback_hold_ok_arms.add(aid)
+        still_pending = [aid for aid in self.follows if aid not in self._fallback_hold_ok_arms]
+        self._fallback_hold_ok = not still_pending
         if self._fallback_hold_ok:
-            self._add_event("warn", "fallback_hold_retry",
-                            "兜底 hold 重试成功：机械臂已就地保持", {"reply": reply})
+            self._add_event(
+                "warn",
+                "fallback_hold_retry",
+                "兜底 hold 重试成功：所有机械臂已就地保持",
+                {"arms": replies},
+            )
         else:
-            log.error("兜底 hold 重试失败：跟随服务 %s 无响应", self.cfg.follow_endpoint)
+            log.error(
+                "兜底 hold 重试失败：跟随服务 %s 无响应",
+                self._follow_endpoints_summary(still_pending),
+            )
+
+    async def _send_follow_client(
+        self, client: FollowClient, action: str, *, timeout_s: float | None = None
+    ) -> dict[str, Any] | None:
+        if action == "hold":
+            return await client.hold(timeout_s=timeout_s or 3.0)
+        if action == "latch":
+            return await client.latch(timeout_s=timeout_s or 3.0)
+        if action == "stop":
+            return await client.stop(timeout_s=timeout_s or 2.0)
+        if action == "start":
+            return await client.start(timeout_s=timeout_s or 3.0)
+        raise ValueError(f"不支持的跟随指令 {action!r}")
 
     async def _send_follow(
         self, action: str, *, timeout_s: float | None = None
     ) -> dict[str, Any] | None:
-        if action == "hold":
-            return await self.follow.hold(timeout_s=timeout_s or 3.0)
-        if action == "latch":
-            return await self.follow.latch(timeout_s=timeout_s or 3.0)
-        if action == "stop":
-            return await self.follow.stop(timeout_s=timeout_s or 2.0)
-        if action == "start":
-            return await self.follow.start(timeout_s=timeout_s or 3.0)
-        raise ValueError(f"不支持的跟随指令 {action!r}")
+        return await self._send_follow_client(self.follow, action, timeout_s=timeout_s)
+
+    async def _send_follow_all(
+        self,
+        action: str,
+        *,
+        timeout_s: float | None = None,
+        arm_ids: Iterable[str] | None = None,
+    ) -> dict[str, dict[str, Any] | None]:
+        targets = (
+            list(self.follows.keys())
+            if arm_ids is None
+            else [aid for aid in arm_ids if aid in self.follows]
+        )
+
+        async def _one(aid: str) -> tuple[str, dict[str, Any] | None]:
+            try:
+                rep = await self._send_follow_client(
+                    self.follows[aid], action, timeout_s=timeout_s
+                )
+                return aid, rep
+            except Exception as exc:  # noqa: BLE001
+                log.warning("向 %s 下发 %s 异常：%s", aid, action, exc)
+                return aid, None
+
+        pairs = await asyncio.gather(*(_one(aid) for aid in targets))
+        return dict(pairs)
 
     # ── 动作接口（DESIGN 4.2） ──────────────────────────────────────────────
     async def handle_action(self, message: dict[str, Any]) -> dict[str, Any]:
@@ -502,8 +653,8 @@ class Bridge:
             started, failures = await self._ensure_processes(
                 viewer=viewer, record=record
             )
-            critical = [f for f in failures
-                        if f["process"] in ("teleop", "follow_server")]
+            critical_names = {"teleop", *self._follow_process_names()}
+            critical = [f for f in failures if f["process"] in critical_names]
             if critical:
                 self._forward_enabled = False
                 for pname in reversed(started):
@@ -720,8 +871,7 @@ class Bridge:
         self._add_event("warn", "unknown_action", f"未知动作：{action or '(空)'}")
         return _receipt_error("UnknownAction", f"未知动作：{action or '(空)'}")
 
-    @staticmethod
-    def _action_process_names(message: dict[str, Any]) -> list[str]:
+    def _action_process_names(self, message: dict[str, Any]) -> list[str]:
         raw: list[Any] = []
         for key in ("name", "process", "processes"):
             value = message.get(key)
@@ -729,9 +879,21 @@ class Bridge:
                 raw.append(value)
             elif isinstance(value, (list, tuple)):
                 raw.extend(value)
+        follow_names = self._follow_process_names()
         names: list[str] = []
         for item in raw:
-            if isinstance(item, str) and item and item not in names:
+            if not isinstance(item, str) or not item:
+                continue
+            if (
+                item == "follow_server"
+                and "follow_server" not in self.cfg.processes
+                and any(n in self.cfg.processes for n in follow_names)
+            ):
+                for fname in follow_names:
+                    if fname in self.cfg.processes and fname not in names:
+                        names.append(fname)
+                continue
+            if item not in names:
                 names.append(item)
         return names
 
@@ -759,13 +921,14 @@ class Bridge:
                 "BadRequest", "arms.set 需要 devices 或 effectors/grippers 参数"
             )
 
-        follow = self.cfg.processes.get("follow_server")
-        if follow is not None and follow.kind == KIND_CUSTOM:
-            return self._action_refused(
-                "Unsupported",
-                "跟随服务的命令是自定义的（FOLLOW_SERVER_CMD）：桥改不了它的串口。"
-                "请把口写进那条命令，或去掉 FOLLOW_SERVER_CMD 让桥托管",
-            )
+        for fname in self._follow_process_names():
+            follow = self.cfg.processes.get(fname)
+            if follow is not None and follow.kind == KIND_CUSTOM:
+                return self._action_refused(
+                    "Unsupported",
+                    f"跟随服务 {fname} 的命令是自定义的（FOLLOW_SERVER_CMD）：桥改不了它的串口。"
+                    "请把口写进那条命令，或去掉 FOLLOW_SERVER_CMD 让桥托管",
+                )
         aggregator = self.cfg.processes.get("status_aggregator")
         if aggregator is not None and aggregator.kind == KIND_CUSTOM:
             return self._action_refused(
@@ -1506,13 +1669,13 @@ class Bridge:
     def _link_busy(self) -> str | None:
         """改臂映射前的忙判据：跟随中，或**占着串口 / CAN 口、命令行走真机**的进程还在跑。
 
-        问 `teleop`、`follow_server` 与 `gripper_server`：它们的命令行里有串口 / CAN 口
+        问 `teleop`、所有 `follow_server*` 与 `gripper_server`：它们的命令行里有串口 / CAN 口
         （启动那一刻冻下来的）。汇总服务只读轮询、不碰硬件，它那把 `--arm` 里的接口名
         只用于对拍；让它继续跑，下一次拉起时用新映射即可，不该因为它把整张卡锁成不可改。
         """
         if self.governor.following:
             return "遥操"
-        for name in ("teleop", "follow_server", GRIPPER_SERVER_PROCESS):
+        for name in ("teleop", *self._follow_process_names(), GRIPPER_SERVER_PROCESS):
             if self.supervisor.running(name):
                 return f"受管进程 {name}"
         return None
@@ -1539,8 +1702,9 @@ class Bridge:
         avoid_telemetry: set[tuple[str, int]] = {
             (_norm_loopback(self.cfg.bridge_host), self.cfg.bridge_port),
             (_norm_loopback(self.cfg.teleop_host), self.cfg.teleop_port),
-            (_norm_loopback(self.cfg.follow_host), self.cfg.follow_port),
         }
+        for arm in self.cfg.resolved_arms():
+            avoid_telemetry.add((_norm_loopback(arm.follow_host), arm.follow_port))
         for ep in self._active_telemetry_endpoints.values():
             try:
                 ep_h, ep_p = parse_endpoint(ep, 0)
@@ -1549,12 +1713,70 @@ class Bridge:
             except ValueError:
                 pass
 
-        # 先跟随服务，再夹爪服务，再状态汇总，最后 teleop 和独立末端节点：
-        # * teleop 真机客户端启动即连 9001，所以等 9001 真的在听了再拉 teleop；
+        follow_names = self._follow_process_names()
+        follow_to_wait: list[Any] = []
+
+        # 先拉起全部跟随服务并并发等端口就绪，再夹爪服务、状态汇总，最后 teleop 和独立末端节点：
+        # * teleop 真机客户端启动即连 9001（及双臂 9002），所以等所有跟随服务在听了再拉 teleop；
         # * gripper_server 先于 status_aggregator 与 effector 拉起，避免 9003 拒连刷屏，
         #   且已在跑时仍再检查一次使能态（松弛则发一次 open）。
+        for follow_idx, name in enumerate(follow_names):
+            if not self.supervisor.configured(name):
+                continue
+            if self.supervisor.running(name):
+                continue
+            spec = self.cfg.processes.get(name)
+            arm_cfg = self._arm_for_process(name)
+            argv: tuple[str, ...] | None = None
+            env_overrides: dict[str, str] | None = None
+            telemetry_ep: str | None = None
+            if record and spec is not None:
+                try:
+                    existing = option_value(spec.argv, "--telemetry-tcp")
+                    resolved = existing or _resolve_telemetry_endpoint(
+                        self.cfg.follow_telemetry_tcp,
+                        explicit=(self.cfg.follow_telemetry_tcp_explicit and follow_idx == 0),
+                        avoid=avoid_telemetry,
+                    )
+                    argv, env_overrides, telemetry_ep = with_follow_telemetry(
+                        spec,
+                        resolved,
+                        arm_side=(arm_cfg.side if arm_cfg is not None else self.cfg.arm_side),
+                        arm_id=(arm_cfg.arm_id if arm_cfg is not None else self.cfg.zenoh_arm_id),
+                    )
+                except (ValueError, RuntimeError) as exc:
+                    failures.append({"process": name, "error": str(exc)})
+                    continue
+
+            reply = await self._start_process(
+                name,
+                argv=argv,
+                env_overrides=env_overrides,
+                telemetry_endpoint=telemetry_ep,
+            )
+            if not reply.get("ok"):
+                failures.append({"process": name,
+                                 "error": str(reply.get("error") or "启动失败")})
+                continue
+            if self.supervisor.running(name):
+                started.append(name)
+            if arm_cfg is not None:
+                follow_to_wait.append(arm_cfg)
+
+        if follow_to_wait:
+            await asyncio.gather(
+                *(
+                    self._wait_for_port(
+                        arm.follow_host,
+                        arm.follow_port,
+                        8.0,
+                        alive=lambda n=arm.process_name: self.supervisor.running(n),
+                    )
+                    for arm in follow_to_wait
+                )
+            )
+
         for name in (
-            "follow_server",
             GRIPPER_SERVER_PROCESS,
             "status_aggregator",
             "teleop",
@@ -1566,38 +1788,24 @@ class Bridge:
             if was_running and name != GRIPPER_SERVER_PROCESS:
                 continue
             spec = self.cfg.processes.get(name)
-            argv: tuple[str, ...] | None = None
-            env_overrides: dict[str, str] | None = None
-            telemetry_ep: str | None = None
+            argv = None
+            env_overrides = None
+            telemetry_ep = None
             if name == "teleop" and viewer is not None and spec is not None:
                 argv = replace_viewer(spec.argv, viewer)
-            if record and spec is not None:
+            if record and spec is not None and name == "teleop":
                 base_argv = argv if argv is not None else spec.argv
                 base_spec = replace(spec, argv=base_argv)
                 try:
-                    if name == "follow_server":
-                        existing = option_value(base_argv, "--telemetry-tcp")
-                        resolved = existing or _resolve_telemetry_endpoint(
-                            self.cfg.follow_telemetry_tcp,
-                            explicit=self.cfg.follow_telemetry_tcp_explicit,
-                            avoid=avoid_telemetry,
-                        )
-                        argv, env_overrides, telemetry_ep = with_follow_telemetry(
-                            base_spec,
-                            resolved,
-                            arm_side=self.cfg.arm_side,
-                            arm_id=self.cfg.zenoh_arm_id,
-                        )
-                    elif name == "teleop":
-                        existing = option_value(base_argv, "--joint-tcp")
-                        resolved = existing or _resolve_telemetry_endpoint(
-                            self.cfg.teleop_telemetry_tcp,
-                            explicit=self.cfg.teleop_telemetry_tcp_explicit,
-                            avoid=avoid_telemetry,
-                        )
-                        argv, env_overrides, telemetry_ep = with_teleop_telemetry(
-                            base_spec, resolved
-                        )
+                    existing = option_value(base_argv, "--joint-tcp")
+                    resolved = existing or _resolve_telemetry_endpoint(
+                        self.cfg.teleop_telemetry_tcp,
+                        explicit=self.cfg.teleop_telemetry_tcp_explicit,
+                        avoid=avoid_telemetry,
+                    )
+                    argv, env_overrides, telemetry_ep = with_teleop_telemetry(
+                        base_spec, resolved
+                    )
                 except (ValueError, RuntimeError) as exc:
                     failures.append({"process": name, "error": str(exc)})
                     continue
@@ -1614,13 +1822,6 @@ class Bridge:
                 continue
             if not was_running and self.supervisor.running(name):
                 started.append(name)
-            if name == "follow_server":
-                await self._wait_for_port(
-                    self.cfg.follow_host,
-                    self.cfg.follow_port,
-                    8.0,
-                    alive=lambda: self.supervisor.running("follow_server"),
-                )
         return started, failures
 
     async def _wait_for_port(
@@ -1870,7 +2071,7 @@ class Bridge:
             if not detected_ep:
                 if name == "teleop":
                     detected_ep = option_value(effective_argv, "--joint-tcp")
-                elif name == "follow_server":
+                elif self._is_follow_process(name):
                     detected_ep = option_value(effective_argv, "--telemetry-tcp")
             if detected_ep:
                 self._active_telemetry_endpoints[name] = detected_ep
@@ -1970,33 +2171,37 @@ class Bridge:
 
     def _collect_telemetry_endpoints(self) -> tuple[str, ...]:
         out: list[str] = []
-        for name, explicit_flag, fallback_ep in (
-            (
-                "teleop",
-                self.cfg.teleop_telemetry_tcp_explicit,
-                self.cfg.teleop_telemetry_tcp,
-            ),
-            (
-                "follow_server",
-                self.cfg.follow_telemetry_tcp_explicit,
-                self.cfg.follow_telemetry_tcp,
-            ),
+        active_teleop = self._running_telemetry_endpoint("teleop")
+        if active_teleop and active_teleop not in out:
+            out.append(active_teleop)
+        elif (
+            not self.supervisor.configured("teleop")
+            and self.cfg.teleop_telemetry_tcp_explicit
+            and self.cfg.teleop_telemetry_tcp not in out
         ):
-            active = self._running_telemetry_endpoint(name)
-            if active and active not in out:
-                out.append(active)
-            elif (
-                not self.supervisor.configured(name)
-                and explicit_flag
-                and fallback_ep not in out
-            ):
-                out.append(fallback_ep)
+            out.append(self.cfg.teleop_telemetry_tcp)
+
+        follow_names = self._follow_process_names()
+        any_follow_configured = False
+        for fname in follow_names:
+            if self.supervisor.configured(fname):
+                any_follow_configured = True
+            active_follow = self._running_telemetry_endpoint(fname)
+            if active_follow and active_follow not in out:
+                out.append(active_follow)
+        if (
+            not any_follow_configured
+            and self.cfg.follow_telemetry_tcp_explicit
+            and self.cfg.follow_telemetry_tcp not in out
+        ):
+            out.append(self.cfg.follow_telemetry_tcp)
         return tuple(out)
 
     def _precheck_recording_start(self, record_dir: Path) -> dict[str, Any] | None:
+        follow_names = self._follow_process_names()
         without_telemetry = [
             name
-            for name in ("teleop", "follow_server")
+            for name in ("teleop", *follow_names)
             if self.supervisor.configured(name)
             and self.supervisor.running(name)
             and not self._running_telemetry_endpoint(name)
@@ -2022,7 +2227,7 @@ class Bridge:
 
         has_source = (
             self.supervisor.configured("teleop")
-            or self.supervisor.configured("follow_server")
+            or any(self.supervisor.configured(n) for n in follow_names)
             or self.cfg.teleop_telemetry_tcp_explicit
             or self.cfg.follow_telemetry_tcp_explicit
         )
@@ -2159,7 +2364,7 @@ class Bridge:
         self._recording_error = None
         self._recording_upstreams = {
             name
-            for name in ("teleop", "follow_server")
+            for name in ("teleop", *self._follow_process_names())
             if self.supervisor.running(name)
         }
         self._add_event(
@@ -2234,35 +2439,42 @@ class Bridge:
         }
 
     # ── 状态快照（DESIGN 4.1） ──────────────────────────────────────────────
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, arm_id: str | None = None) -> dict[str, Any]:
+        target_id = self.cfg.zenoh_arm_id if arm_id is None else arm_id
+        arm_cfg = self.cfg.arm_config(target_id)
+        follow = self.follows.get(target_id, self.follow)
         now_mono = time.monotonic()
         now_wall_ms = int(time.time() * 1000)
         metrics = self.metrics
         age = metrics.age_ms(now_mono)
         online = age is not None and age <= self.cfg.frame_warn_ms
         latency = metrics.latency_ms()
-        arm_state = self.follow.state
+        arm_state = follow.state
         owner = "vr" if (self.governor.following or arm_state in MANAGED_ARM_STATES) else "none"
 
+        statuses = self.supervisor.statuses()
         processes: dict[str, str] = {}
-        for name in PROCESS_NAMES:
+        for name in self._expected_process_names():
             if self.supervisor.configured(name):
-                processes[name] = self.supervisor.statuses().get(name, "unknown")
+                processes[name] = statuses.get(name, "unknown")
             else:
                 processes[name] = "unknown"
         if self.supervisor.configured("effector"):
-            processes["effector"] = self.supervisor.statuses().get("effector", "unknown")
+            processes["effector"] = statuses.get("effector", "unknown")
         if self.supervisor.configured(GRIPPER_SERVER_PROCESS):
-            processes[GRIPPER_SERVER_PROCESS] = self.supervisor.statuses().get(
+            processes[GRIPPER_SERVER_PROCESS] = statuses.get(
                 GRIPPER_SERVER_PROCESS, "unknown"
             )
 
-        record = self.manifest.record_for(self.cfg)
-        eff_record = self.manifest.effector(self.cfg.zenoh_arm_id)
+        record = self.manifest.record_for(self.cfg, target_id)
+        eff_record = self.manifest.effector(target_id)
         gripper_device = (
             eff_record.device
             if (eff_record is not None and eff_record.kind == "gripper")
             else ""
+        )
+        follow_endpoint = (
+            arm_cfg.follow_endpoint if arm_cfg is not None else self.cfg.follow_endpoint
         )
         eff_tcp, eff_tcp_source = self.cfg.effective_tcp_offset(self._effective_overrides)
         grip_tcp = self.cfg.effective_gripper_tcp_offset()
@@ -2277,7 +2489,7 @@ class Bridge:
             "ts": now_wall_ms,
             # 话题中段就是臂身份；上位机按它把一份快照分到对应那条臂（双臂时一条订阅
             # 收多条流）。单臂部署也要发 —— 上位机不从话题自己猜。
-            "arm_id": self.cfg.zenoh_arm_id,
+            "arm_id": target_id,
             "bridge": {
                 "online": True,
                 "version": __version__,
@@ -2329,25 +2541,25 @@ class Bridge:
                 "device_confirmed_at": (
                     record.confirmed_at if record is not None else None
                 ),
-                "follow": self.cfg.follow_endpoint,
+                "follow": follow_endpoint,
                 # 控制通道自述：桥发出去的命令有没有被接住（**不是**下游的状态 ——
                 # 真机状态走上游汇总服务的 `vr_arm` / `vr_grip`）。
                 "commands": {
-                    "requests": self.follow.requests,
-                    "failures": self.follow.failures,
+                    "requests": follow.requests,
+                    "failures": follow.failures,
                     "last_ok_age_ms": _round(
-                        self.follow.last_ok_age_ms(now_mono), ndigits=1
+                        follow.last_ok_age_ms(now_mono), ndigits=1
                     ),
-                    "error": self.follow.last_error,
+                    "error": follow.last_error,
                 },
                 # ── 旧字段（老版本上位机读；新页面不再从快照读真机状态） ──────
                 "source": self.cfg.arm_source,
-                "q": self.follow.q,
+                "q": follow.q,
                 "state": arm_state,
-                "fault": self.follow.fault,
-                "connected": self.follow.connected,
-                "last_ok_age_ms": _round(self.follow.last_ok_age_ms(now_mono), ndigits=1),
-                "error": self.follow.last_error,
+                "fault": follow.fault,
+                "connected": follow.connected,
+                "last_ok_age_ms": _round(follow.last_ok_age_ms(now_mono), ndigits=1),
+                "error": follow.last_error,
             },
             "effector": {
                 "kind": self.cfg.effector_kind,
@@ -2358,7 +2570,7 @@ class Bridge:
                 "remote": self.cfg.effector_remote or None,
                 "managed": self.supervisor.configured("effector"),
                 "gripper_managed": self.supervisor.configured(GRIPPER_SERVER_PROCESS),
-                "status": self.supervisor.statuses().get("effector", "disabled"),
+                "status": statuses.get("effector", "disabled"),
                 "tcp_offset": list(eff_tcp),
                 "tcp_offset_source": eff_tcp_source,
                 "gripper_tcp_offset": list(grip_tcp) if grip_tcp is not None else None,
@@ -2398,7 +2610,7 @@ class Bridge:
             },
             # zenoh 那一段的自述也进快照：上位机装的是"我这条订阅通不通"，
             # 而它看不到自己的对端 —— 桥这边替它说清楚。
-            "zenoh": self._zenoh_state(),
+            "zenoh": self._zenoh_state(target_id),
             "events": self.events.drain(now_wall_ms=now_wall_ms),
         }
 
@@ -2425,19 +2637,21 @@ class Bridge:
             "zenoh": self._zenoh_state(),
         }
 
-    def _zenoh_state(self) -> dict[str, Any]:
+    def _zenoh_state(self, arm_id: str | None = None) -> dict[str, Any]:
         """zenoh 那一段的自述，进快照也进 `/healthz`。
 
         `/healthz` 是 zenoh 挂了以后**唯一还活着**的带外通道（它走头显那个 HTTP 口），
         所以这段必须如实 —— 不然"桥活着但 zenoh 没起来"这件事只有在能看 zenoh 的
         时候才看得见，而那正是看不见的时候。
         """
+        target_id = self.cfg.zenoh_arm_id if arm_id is None else arm_id
         return {
             "ready": self.session is not None,
-            "arm_id": self.cfg.zenoh_arm_id,
+            "arm_id": target_id,
+            "arm_ids": [arm.arm_id for arm in self.cfg.resolved_arms()],
             "frame_topic": protocol.frame_topic(self.cfg.zenoh_arm_id),
-            "status_topic": protocol.status_topic(self.cfg.zenoh_arm_id),
-            "rpc_topic": protocol.rpc_topic(self.cfg.zenoh_arm_id),
+            "status_topic": protocol.status_topic(target_id),
+            "rpc_topic": protocol.rpc_topic(target_id),
             "teleop_subscribed": self.forwarder.subscribed,
             "queue_pending": self.forwarder.pending,
             "studio": self.hub.state(),
@@ -2462,15 +2676,20 @@ class Bridge:
 
     def _log_startup(self) -> None:
         cfg = self.cfg
+        arms = cfg.resolved_arms()
         log.info("litearm-vr-bridge %s 启动", __version__)
         log.info("  头显入口      ws://%s:%d", cfg.bridge_host, cfg.bridge_port)
         log.info("  zenoh         %s", describe(cfg))
         log.info("  帧话题        %s（等 teleop 订阅；队满丢帧并计数）",
                  protocol.frame_topic(cfg.zenoh_arm_id))
-        log.info("  状态/动作话题 %s / %s",
-                 protocol.status_topic(cfg.zenoh_arm_id),
-                 protocol.rpc_topic(cfg.zenoh_arm_id))
-        log.info("  跟随服务      %s（start/hold/latch/stop/ping）", cfg.follow_endpoint)
+        for arm in arms:
+            log.info("  状态/动作话题 %s / %s",
+                     protocol.status_topic(arm.arm_id),
+                     protocol.rpc_topic(arm.arm_id))
+        log.info(
+            "  跟随服务      %s（start/hold/latch/stop/ping）",
+            self._follow_endpoints_summary(),
+        )
         log.info("  阈值          告警 %.0f ms / 兜底 hold %.0f ms（%s）",
                  cfg.frame_warn_ms, cfg.frame_fallback_ms,
                  "开" if cfg.fallback_enabled else "关")

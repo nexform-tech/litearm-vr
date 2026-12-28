@@ -25,7 +25,7 @@ import logging
 import queue
 import threading
 import time
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Sequence
 
 log = logging.getLogger("litearm_vr_bridge.studio")
 
@@ -38,7 +38,7 @@ _STOP_TIMEOUT_S = 2.0
 
 
 class StudioLink:
-    """`vr_status` 的发布者 + `vr_rpc` 的 queryable。"""
+    """`vr_status` 的发布者 + `vr_rpc` 的 queryable（单臂 1 组，双臂每臂 1 组）。"""
 
     def __init__(
         self,
@@ -48,19 +48,31 @@ class StudioLink:
         status_topic: str,
         rpc_topic: str,
         status_hz: float = 10.0,
+        extra_arms: Sequence[tuple[str, str, SnapshotProvider]] = (),
     ) -> None:
         self._snapshot_provider = snapshot_provider
         self._action_handler = action_handler
         self._status_topic = status_topic
         self._rpc_topic = rpc_topic
+        self._status_specs: list[tuple[str, SnapshotProvider]] = [
+            (status_topic, snapshot_provider)
+        ]
+        self._rpc_topics: list[str] = [rpc_topic]
+        for extra_status, extra_rpc, extra_provider in extra_arms:
+            if extra_status and extra_status not in {t for t, _ in self._status_specs}:
+                self._status_specs.append((extra_status, extra_provider))
+            if extra_rpc and extra_rpc not in self._rpc_topics:
+                self._rpc_topics.append(extra_rpc)
         self._interval_s = 1.0 / max(status_hz, 0.1)
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Task[None] | None = None
         self._publisher: Any = None
         self._queryable: Any = None
+        self._publishers: list[Any] = []
+        self._queryables: list[Any] = []
         #: maxsize=1：状态是整份覆盖式，积压的旧快照没有意义，直接丢
-        self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=1)
+        self._queue: queue.Queue[list[tuple[Any, bytes]] | None] = queue.Queue(maxsize=1)
         self._thread: threading.Thread | None = None
         self._closing = False
 
@@ -73,13 +85,24 @@ class StudioLink:
     def start(self, session: Any, loop: asyncio.AbstractEventLoop) -> None:
         """声明发布者与 queryable，起发布线程，并在事件循环上起推送节拍。"""
         self._loop = loop
-        self._publisher = session.declare_publisher(self._status_topic)
-        self._queryable = session.declare_queryable(self._rpc_topic, self._on_query)
+        self._publishers = [
+            session.declare_publisher(topic) for topic, _ in self._status_specs
+        ]
+        self._queryables = [
+            session.declare_queryable(topic, self._on_query)
+            for topic in self._rpc_topics
+        ]
+        self._publisher = self._publishers[0] if self._publishers else None
+        self._queryable = self._queryables[0] if self._queryables else None
         self._thread = threading.Thread(target=self._run, name="zenoh-status", daemon=True)
         self._thread.start()
         self._task = loop.create_task(self._loop_tick(), name="status-publish")
-        log.info("状态发布 %s（%.0f Hz）；动作 %s", self._status_topic, 1 / self._interval_s,
-                 self._rpc_topic)
+        log.info(
+            "状态发布 %s（%.0f Hz）；动作 %s",
+            ", ".join(topic for topic, _ in self._status_specs),
+            1 / self._interval_s,
+            ", ".join(self._rpc_topics),
+        )
 
     def stop(self) -> None:
         """停线程、撤销声明。同步阻塞，从事件循环调用请用 `asyncio.to_thread`。"""
@@ -105,13 +128,15 @@ class StudioLink:
             if thread.is_alive():
                 log.warning("zenoh-status 线程 %.1fs 内没停下来，不再等它", _STOP_TIMEOUT_S)
 
-        for prim in (self._queryable, self._publisher):
+        for prim in (*self._queryables, *self._publishers):
             if prim is None:
                 continue
             try:
                 prim.undeclare()
             except Exception as exc:  # noqa: BLE001
                 log.debug("撤销 zenoh 声明时出错（忽略）：%s", exc)
+        self._queryables = []
+        self._publishers = []
         self._queryable = self._publisher = None
 
     # ── 观测 ────────────────────────────────────────────────────────────────
@@ -122,14 +147,15 @@ class StudioLink:
 
     @property
     def subscribed(self) -> bool:
-        publisher = self._publisher
-        if publisher is None:
-            return False
-        try:
-            return bool(publisher.matching_status.matching)  # 属性套属性，别加括号
-        except Exception as exc:  # noqa: BLE001
-            log.debug("查订阅状态失败：%s", exc)
-            return False
+        for publisher in self._publishers:
+            if publisher is None:
+                continue
+            try:
+                if bool(publisher.matching_status.matching):  # 属性套属性，别加括号
+                    return True
+            except Exception as exc:  # noqa: BLE001
+                log.debug("查订阅状态失败：%s", exc)
+        return False
 
     # ── 推送节拍（事件循环） ────────────────────────────────────────────────
     async def _loop_tick(self) -> None:
@@ -140,42 +166,47 @@ class StudioLink:
         """
         while not self._closing:
             started = time.monotonic()
-            try:
-                payload = json.dumps(self._snapshot_provider(), ensure_ascii=False)
-            except Exception as exc:  # noqa: BLE001
-                self.last_error = f"快照序列化失败：{exc}"
-                log.error("%s", self.last_error)
-            else:
-                self._offer(payload.encode("utf-8"))
+            batch: list[tuple[Any, bytes]] = []
+            for publisher, (_, provider) in zip(self._publishers, self._status_specs):
+                try:
+                    payload = json.dumps(provider(), ensure_ascii=False)
+                except Exception as exc:  # noqa: BLE001
+                    self.last_error = f"快照序列化失败：{exc}"
+                    log.error("%s", self.last_error)
+                    continue
+                batch.append((publisher, payload.encode("utf-8")))
+            if batch:
+                self._offer(batch)
             await asyncio.sleep(max(self._interval_s - (time.monotonic() - started), 0.001))
 
-    def _offer(self, payload: bytes) -> None:
+    def _offer(self, batch: list[tuple[Any, bytes]]) -> None:
         """入队最新快照；满了就把旧的挤掉（整份覆盖式，旧的无意义）。"""
         try:
-            self._queue.put_nowait(payload)
+            self._queue.put_nowait(batch)
         except queue.Full:
             try:
                 self._queue.get_nowait()
             except queue.Empty:
                 pass
             try:
-                self._queue.put_nowait(payload)
+                self._queue.put_nowait(batch)
             except queue.Full:
                 pass
 
     def _run(self) -> None:
         while True:
-            payload = self._queue.get()
-            if payload is None:
+            batch = self._queue.get()
+            if batch is None:
                 return
-            try:
-                self._publisher.put(payload)
-            except Exception as exc:  # noqa: BLE001
-                self.publish_failures += 1
-                self.last_error = f"{type(exc).__name__}: {exc}"
-                log.warning("发布快照失败（下一拍继续）：%s", self.last_error)
-                continue
-            self.published += 1
+            for publisher, payload in batch:
+                try:
+                    publisher.put(payload)
+                except Exception as exc:  # noqa: BLE001
+                    self.publish_failures += 1
+                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    log.warning("发布快照失败（下一拍继续）：%s", self.last_error)
+                    continue
+                self.published += 1
 
     # ── 动作（zenoh 回调线程） ──────────────────────────────────────────────
     def _on_query(self, query: Any) -> None:

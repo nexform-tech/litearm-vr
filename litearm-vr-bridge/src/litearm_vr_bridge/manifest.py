@@ -121,20 +121,54 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
-def _config_device(cfg: Any) -> str:
+def _config_device(cfg: Any, arm_cfg: Any | None = None) -> str:
     """出厂 / 部署时写的臂硬件口（sdk 模式是 CAN 接口）。"""
+    if arm_cfg is not None:
+        if cfg.follow_mode == "sdk":
+            return arm_cfg.follow_can
+        return arm_cfg.follow_serial
     if cfg.follow_mode == "sdk":
         return cfg.follow_can
     return cfg.follow_serial
 
 
-def _mode_device(device: str, cfg: Any) -> str:
+def _mode_device(device: str, cfg: Any, arm_cfg: Any | None = None) -> str:
     """把记录里的口换成当前模式认的那种写法（见 `record_for`）。"""
+    default_can = arm_cfg.follow_can if arm_cfg is not None else cfg.follow_can
+    default_serial = arm_cfg.follow_serial if arm_cfg is not None else cfg.follow_serial
     if cfg.follow_mode == "sdk":
-        return cfg.follow_can if device.startswith("/") else device
+        return default_can if device.startswith("/") else device
     if device and not device.startswith("/"):
-        return cfg.follow_serial
+        return default_serial
     return device
+
+
+def _resolved_arms(cfg: Any) -> tuple[Any, ...]:
+    resolver = getattr(cfg, "resolved_arms", None)
+    if callable(resolver):
+        arms = tuple(resolver())
+        if arms:
+            return arms
+    return (
+        bridge_config.ArmConfig(
+            arm_id=cfg.zenoh_arm_id,
+            side=cfg.arm_side,
+            follow_host=cfg.follow_host,
+            follow_port=cfg.follow_port,
+            follow_serial=cfg.follow_serial,
+            follow_can=cfg.follow_can,
+            process_name="follow_server",
+            gripper_can=getattr(cfg, "gripper_can", ""),
+            gripper_endpoint=getattr(cfg, "gripper_endpoint", ""),
+        ),
+    )
+
+
+def _arm_cfg(cfg: Any, arm_id: str) -> Any | None:
+    for arm in _resolved_arms(cfg):
+        if arm.arm_id == arm_id:
+            return arm
+    return None
 
 
 class Manifest:
@@ -156,14 +190,17 @@ class Manifest:
         """读记录；文件不在 / 坏了就用 config 推导出来的默认值（不拦启动）。"""
         resolved = cfg.manifest_path if path is None else path
         arm_id = cfg.zenoh_arm_id
+        arms = _resolved_arms(cfg)
+        arms_by_id = {arm.arm_id: arm for arm in arms}
         records = {
-            arm_id: ArmRecord(
-                arm_id=arm_id,
-                side=cfg.arm_side,
-                device=_config_device(cfg),
+            arm.arm_id: ArmRecord(
+                arm_id=arm.arm_id,
+                side=arm.side,
+                device=_config_device(cfg, arm),
                 source="config",
                 confirmed_at=None,
             )
+            for arm in arms
         }
         effectors: dict[str, EffectorRecord] = {}
         eff_kind = getattr(cfg, "effector_kind", "none") or "none"
@@ -177,14 +214,25 @@ class Manifest:
                 source="config",
                 confirmed_at=None,
             )
+        for arm in arms:
+            if arm.arm_id != arm_id and arm.gripper_can:
+                effectors[arm.arm_id] = EffectorRecord(
+                    slot=arm.arm_id,
+                    kind="gripper",
+                    device=arm.gripper_can,
+                    endpoint=arm.gripper_endpoint,
+                    source="config",
+                    confirmed_at=None,
+                )
 
         if resolved is not None:
             file_arms, file_effs = _read_file(resolved, known=set(records))
             for key, record in file_arms.items():
                 base = records[key]
+                arm_cfg = arms_by_id.get(key)
                 records[key] = replace(
                     record,
-                    side=cfg.arm_side if key == arm_id else (record.side or base.side),
+                    side=arm_cfg.side if arm_cfg is not None else (record.side or base.side),
                     device=record.device or base.device,
                 )
             for slot, eff in file_effs.items():
@@ -206,13 +254,24 @@ class Manifest:
     def effector(self, slot: str) -> EffectorRecord | None:
         return self._effectors.get(slot)
 
-    def record_for(self, cfg: Any) -> ArmRecord | None:
-        """这条臂在**当前 follow.mode 下**生效的记录。"""
-        record = self._records.get(cfg.zenoh_arm_id)
+    def record_for(self, cfg: Any, arm_id: str | None = None) -> ArmRecord | None:
+        """指定臂（默认主臂）在**当前 follow.mode 下**生效的记录。"""
+        target_id = cfg.zenoh_arm_id if arm_id is None else arm_id
+        record = self._records.get(target_id)
         if record is None:
             return None
-        device = _mode_device(record.device, cfg)
+        arm_cfg = _arm_cfg(cfg, target_id)
+        device = _mode_device(record.device, cfg, arm_cfg)
         return replace(record, device=device) if device != record.device else record
+
+    def records_for(self, cfg: Any) -> list[ArmRecord]:
+        """本机所有臂在**当前 follow.mode 下**生效的记录清单。"""
+        out: list[ArmRecord] = []
+        for arm_id in self._records:
+            rec = self.record_for(cfg, arm_id)
+            if rec is not None:
+                out.append(rec)
+        return out
 
     @property
     def arm_ids(self) -> tuple[str, ...]:
@@ -221,12 +280,14 @@ class Manifest:
     def effector_view(self, cfg: Any) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for slot, eff in self._effectors.items():
+            arm_cfg = _arm_cfg(cfg, slot)
+            default_ep = arm_cfg.gripper_endpoint if arm_cfg is not None else cfg.gripper_endpoint
             out.append(
                 {
                     "slot": slot,
                     "kind": eff.kind,
                     "device": eff.device,
-                    "endpoint": eff.endpoint or cfg.gripper_endpoint,
+                    "endpoint": eff.endpoint or default_ep,
                     "source": eff.source,
                     "confirmed_at": eff.confirmed_at,
                 }
@@ -235,9 +296,10 @@ class Manifest:
 
     def view(self, cfg: Any) -> list[dict[str, Any]]:
         """给回执 / 快照用的臂清单（保留兼容字段 `gripper` 供外部 Studio 使用）。"""
-        follow = cfg.follow_endpoint
         out: list[dict[str, Any]] = []
         for record in self._records.values():
+            arm_cfg = _arm_cfg(cfg, record.arm_id)
+            follow = arm_cfg.follow_endpoint if arm_cfg is not None else cfg.follow_endpoint
             eff = self._effectors.get(record.arm_id)
             gripper_device = (
                 eff.device if (eff is not None and eff.kind == "gripper") else ""
@@ -247,7 +309,7 @@ class Manifest:
                 {
                     "arm_id": record.arm_id,
                     "side": record.side,
-                    "device": _mode_device(record.device, cfg),
+                    "device": _mode_device(record.device, cfg, arm_cfg),
                     "gripper": gripper_device,
                     "effector": eff_dict,
                     "device_source": record.source,
@@ -441,37 +503,52 @@ class Manifest:
 
     # ── 生效：重建受管进程的命令行 ──────────────────────────────────────────
     def apply_to_processes(self, cfg: Any) -> dict[str, Any]:
-        """把记录套进 `follow_server` / `status_aggregator` / `effector` 的命令行。"""
+        """把记录套进所有 follow_server / `status_aggregator` / `effector` 的命令行。"""
         specs = dict(cfg.processes)
         arm_id = cfg.zenoh_arm_id
-        record = self.record_for(cfg)
-        if record is None:
-            return specs
-        eff = self._effectors.get(arm_id)
+        arms = _resolved_arms(cfg)
+        arm_flags: list[str] = []
+        gripper_flags: list[str] = []
+        has_any_record = False
 
-        follow = specs.get("follow_server")
-        device = record.device
-        device_flag = self._device_option(follow) if follow is not None else None
-        if follow is not None and device_flag is not None and device:
-            specs["follow_server"] = replace(
-                follow, argv=_replace_option(follow.argv, device_flag, device)
-            )
-
-        aggregator = specs.get("status_aggregator")
-        if aggregator is not None and aggregator.kind == bridge_config.KIND_AGGREGATOR:
-            argv = _replace_option(
-                aggregator.argv,
-                "--arm",
-                _aggregator_arm(arm_id, device, cfg.follow_endpoint),
-            )
+        for arm in arms:
+            record = self.record_for(cfg, arm.arm_id)
+            if record is None:
+                continue
+            has_any_record = True
+            device = record.device
+            follow = specs.get(arm.process_name)
+            if follow is None and len(arms) == 1:
+                follow = specs.get("follow_server")
+                proc_key = "follow_server"
+            else:
+                proc_key = arm.process_name
+            device_flag = self._device_option(follow) if follow is not None else None
+            if follow is not None and device_flag is not None and device:
+                specs[proc_key] = replace(
+                    follow, argv=_replace_option(follow.argv, device_flag, device)
+                )
+            arm_flags.append(_aggregator_arm(arm.arm_id, device, arm.follow_endpoint))
+            eff = self._effectors.get(arm.arm_id)
             grip_can = eff.device if (eff is not None and eff.kind == "gripper") else ""
             grip_ep = (
-                eff.endpoint if (eff is not None and eff.endpoint) else cfg.gripper_endpoint
+                eff.endpoint
+                if (eff is not None and eff.endpoint)
+                else (arm.gripper_endpoint or (cfg.gripper_endpoint if arm.arm_id == arm_id else ""))
             )
-            argv = _replace_option(
-                argv,
-                "--gripper",
-                _aggregator_gripper(arm_id, grip_can, grip_ep),
+            g_spec = _aggregator_gripper(arm.arm_id, grip_can, grip_ep)
+            if g_spec != "none":
+                gripper_flags.append(g_spec)
+
+        if not has_any_record:
+            return specs
+
+        eff = self._effectors.get(arm_id)
+        aggregator = specs.get("status_aggregator")
+        if aggregator is not None and aggregator.kind == bridge_config.KIND_AGGREGATOR:
+            argv = _replace_repeated_option(aggregator.argv, "--arm", arm_flags)
+            argv = _replace_repeated_option(
+                argv, "--gripper", gripper_flags or ["none"]
             )
             specs["status_aggregator"] = replace(aggregator, argv=argv)
 
@@ -599,6 +676,40 @@ def _replace_option(argv: tuple[str, ...], flag: str, value: str) -> tuple[str, 
             out[index] = f"{flag}={value}"
             return tuple(out)
     out += [flag, value]
+    return tuple(out)
+
+
+def _replace_repeated_option(
+    argv: tuple[str, ...], flag: str, values: list[str]
+) -> tuple[str, ...]:
+    """把全部 `--flag 值` / `--flag=值` 替换为新的重复序列；保留首次出现位置，没有就追加。"""
+    out: list[str] = []
+    inserted = False
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token == flag:
+            if not inserted:
+                for val in values:
+                    out += [flag, val]
+                inserted = True
+            if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if token.startswith(flag + "="):
+            if not inserted:
+                for val in values:
+                    out += [flag, val]
+                inserted = True
+            i += 1
+            continue
+        out.append(token)
+        i += 1
+    if not inserted:
+        for val in values:
+            out += [flag, val]
     return tuple(out)
 
 

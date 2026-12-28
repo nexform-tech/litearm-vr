@@ -6,9 +6,9 @@
 #   ./scripts/start.sh --status     # 看一眼现状（follow 端口 + 桥链路）
 #   ./scripts/start.sh -- --no-venv # `--` 之后的参数原样转给 up.sh
 #
-# 为什么要有它：桥只持有**一个** follow 端点（FOLLOW_SERVER_ENDPOINT），管不了两臂。
-# 本机把 FOLLOW_SERVER_CMD 留空（见 ~/.config/litearm-vr-bridge/env），于是两个
-# follow server 得手工起 —— 本脚本就是把那两步 + up.sh --link 合成一条。
+# 说明：桥在 dual_side / dual_upright 构型下现已原生托管左右双臂 follow server
+# （follow_server_armA:9001 / follow_server_armB:9002）。本脚本仍保留给将
+# FOLLOW_SERVER_CMD 显式留空、希望手工独立拉起两条 follow server 的本地调试场景。
 #
 # 前提：
 #   1) 机械臂已上电、工作区无人、急停在手（按住 grip 将以当前关节姿态锚定并驱动真机，A 键回零）。

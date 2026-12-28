@@ -181,12 +181,22 @@ SETTINGS: tuple[Setting, ...] = (
     Setting(
         "follow.serial", "text", "follow_serial", ("FOLLOW_SERVER_SERIAL",),
         APPLY_RESTART,
-        doc="STM32 串口；留空 = 上游自动发现。臂映射卡确认过的口**优先于**这里",
+        doc="STM32 串口（单臂或双臂左臂）；留空 = 上游自动发现。臂映射卡确认过的口**优先于**这里",
+    ),
+    Setting(
+        "follow.right_serial", "text", "follow_right_serial", ("FOLLOW_SERVER_RIGHT_SERIAL",),
+        APPLY_RESTART,
+        doc="双臂右臂 STM32 串口（dual 构型使用）；默认 /dev/ttyACM1。臂映射卡确认过的口**优先于**这里",
     ),
     Setting(
         "follow.can", "text", "follow_can", ("FOLLOW_SERVER_CAN",),
         APPLY_RESTART,
-        doc="sdk 模式的 CAN 接口（can0）",
+        doc="sdk 模式的 CAN 接口（单臂或双臂左臂，默认 can0）",
+    ),
+    Setting(
+        "follow.right_can", "text", "follow_right_can", ("FOLLOW_SERVER_RIGHT_CAN",),
+        APPLY_RESTART,
+        doc="双臂右臂 sdk 模式的 CAN 接口（dual 构型使用，默认 can1）",
     ),
     # ── 桥自己 ──────────────────────────────────────────────────────────────
     Setting(
@@ -214,6 +224,11 @@ SETTINGS: tuple[Setting, ...] = (
         "bridge.zenoh_arm_id", "text", "zenoh_arm_id", ("ZENOH_ARM_ID",),
         APPLY_LOCKED, writable=False,
         locked_why="话题中段；改了上位机就订不到快照，连回执都送不回来。",
+    ),
+    Setting(
+        "bridge.zenoh_right_arm_id", "text", "zenoh_right_arm_id", ("ZENOH_RIGHT_ARM_ID",),
+        APPLY_LOCKED, writable=False,
+        locked_why="双臂右臂话题中段（默认 armB）；改了上位机与汇总服务会对不上。",
     ),
     Setting(
         "bridge.zenoh_listen", "text", "zenoh_listen", ("ZENOH_LISTEN_ENDPOINTS",),
