@@ -32,6 +32,7 @@ from .protocol import DEFAULT_ARM_ID, PREFIX
 log = logging.getLogger(__name__)
 
 __all__ = [
+    "ArmConfig",
     "Config",
     "ProcessSpec",
     "SUBMODULES",
@@ -41,6 +42,10 @@ __all__ = [
     "TELEOP_EFFECTOR_SCRIPT",
     "RECORDER_PROCESS",
     "GRIPPER_SERVER_PROCESS",
+    "DEFAULT_RIGHT_ARM_ID",
+    "DEFAULT_FOLLOW_RIGHT_PORT",
+    "DEFAULT_FOLLOW_RIGHT_SERIAL",
+    "DEFAULT_FOLLOW_RIGHT_CAN",
     "DEFAULT_GRIPPER_PORT",
     "DEFAULT_Q_HOME",
     "DEFAULT_SINGLE_Q_HOME",
@@ -91,6 +96,10 @@ DEFAULT_BRIDGE_HOST = "0.0.0.0"
 DEFAULT_BRIDGE_PORT = 8765
 DEFAULT_TELEOP_PORT = 8766
 DEFAULT_FOLLOW_SERVER_PORT = 9001
+DEFAULT_FOLLOW_RIGHT_PORT = 9002
+DEFAULT_FOLLOW_RIGHT_SERIAL = "/dev/ttyACM1"
+DEFAULT_FOLLOW_RIGHT_CAN = "can1"
+DEFAULT_RIGHT_ARM_ID = "armB"
 DEFAULT_GRIPPER_PORT = 9003
 DEFAULT_Q_HOME: tuple[float, ...] = (-1.5708, 0.6, 0.0, -1.7, 0.0, 0.0, 0.0)
 DEFAULT_SINGLE_Q_HOME: tuple[float, ...] = (0.0, -0.5, 0.0, -2.1, 0.0, 0.0, 0.0)
@@ -237,6 +246,25 @@ class ProcessSpec:
 
 
 @dataclass(frozen=True)
+class ArmConfig:
+    """桥托管的一条机械臂配置（单臂 1 条，双臂 2 条：armA=left / armB=right）。"""
+
+    arm_id: str
+    side: str
+    follow_host: str
+    follow_port: int
+    follow_serial: str
+    follow_can: str
+    process_name: str
+    gripper_can: str = ""
+    gripper_endpoint: str = ""
+
+    @property
+    def follow_endpoint(self) -> str:
+        return format_endpoint(self.follow_host, self.follow_port)
+
+
+@dataclass(frozen=True)
 class Config:
     # 头显连这里（只想服务头显 —— 上位机走 zenoh，不经过这个口）
     bridge_host: str = DEFAULT_BRIDGE_HOST
@@ -247,6 +275,8 @@ class Config:
     teleop_port: int = DEFAULT_TELEOP_PORT
     follow_host: str = "127.0.0.1"
     follow_port: int = DEFAULT_FOLLOW_SERVER_PORT
+    follow_right_host: str = "127.0.0.1"
+    follow_right_port: int = DEFAULT_FOLLOW_RIGHT_PORT
 
     # 阈值与频率
     frame_warn_ms: float = 200.0
@@ -265,6 +295,8 @@ class Config:
     # `arm_id` 是话题里那一段，**必须与 teleop / 上位机填的一致**；它同时决定了
     # 本服务与 `litearm-server` 在不在同一棵话题树上（都是 `litearm/v4/{arm}/...`）。
     zenoh_arm_id: str = DEFAULT_ARM_ID
+    #: 双臂构型下的右臂话题中段（默认 armB）
+    zenoh_right_arm_id: str = DEFAULT_RIGHT_ARM_ID
     # peer：既连出去（router）也让别人连进来（teleop、以及同机的 ctl）
     zenoh_mode: str = "peer"
     # 听在这。默认全网卡，头显那台机器之外的 router 才连得进来；只想本机用就改 127.0.0.1
@@ -314,13 +346,17 @@ class Config:
     follow_mode: str = "stm32"
     follow_ctrl_mode: str = DEFAULT_FOLLOW_CTRL_MODE
     follow_serial: str = "/dev/ttyACM0"
+    follow_right_serial: str = DEFAULT_FOLLOW_RIGHT_SERIAL
     follow_can: str = "can0"
+    follow_right_can: str = DEFAULT_FOLLOW_RIGHT_CAN
     #: 这条臂那个夹爪的 CAN 口（空 = 这条臂没有夹爪）
     gripper_can: str = ""
     #: 夹爪服务端点（`host:port`）；空 = 没有夹爪
     gripper_endpoint: str = ""
     #: 单臂落在哪个槽（`left` / `right`）；双臂时空串（一条记录只能报一条臂）
     arm_side: str = "left"
+    #: 显式臂清单（空时由 resolved_arms() 按构型推导：单臂 1 条，双臂 2 条）
+    arms: tuple[ArmConfig, ...] = ()
     #: 显式指定的汇总发布频率；0 = 用 follow.yaml 的 aggregator.publish_hz
     aggregator_publish_hz: float = 0.0
     #: 汇总服务的 zenoh 端点（client 模式连桥的监听端点）
@@ -375,6 +411,68 @@ class Config:
     @property
     def follow_endpoint(self) -> str:
         return format_endpoint(self.follow_host, self.follow_port)
+
+    @property
+    def follow_right_endpoint(self) -> str:
+        return format_endpoint(self.follow_right_host, self.follow_right_port)
+
+    @property
+    def is_dual(self) -> bool:
+        return self.teleop_mount in ("dual_side", "dual_upright")
+
+    def resolved_arms(self) -> tuple[ArmConfig, ...]:
+        """返回本桥管理的臂清单（单臂 1 条，双臂 2 条：armA=left / armB=right）。"""
+        if self.arms:
+            return self.arms
+        if self.is_dual:
+            left_id = self.zenoh_arm_id
+            right_id = self.zenoh_right_arm_id
+            if not right_id or right_id == left_id:
+                right_id = DEFAULT_RIGHT_ARM_ID if left_id != DEFAULT_RIGHT_ARM_ID else f"{left_id}_right"
+            return (
+                ArmConfig(
+                    arm_id=left_id,
+                    side="left",
+                    follow_host=self.follow_host,
+                    follow_port=self.follow_port,
+                    follow_serial=self.follow_serial,
+                    follow_can=self.follow_can,
+                    process_name=f"follow_server_{left_id}",
+                    gripper_can=self.gripper_can,
+                    gripper_endpoint=self.gripper_endpoint,
+                ),
+                ArmConfig(
+                    arm_id=right_id,
+                    side="right",
+                    follow_host=self.follow_right_host,
+                    follow_port=self.follow_right_port,
+                    follow_serial=self.follow_right_serial,
+                    follow_can=self.follow_right_can,
+                    process_name=f"follow_server_{right_id}",
+                ),
+            )
+        return (
+            ArmConfig(
+                arm_id=self.zenoh_arm_id,
+                side=self.arm_side,
+                follow_host=self.follow_host,
+                follow_port=self.follow_port,
+                follow_serial=self.follow_serial,
+                follow_can=self.follow_can,
+                process_name="follow_server",
+                gripper_can=self.gripper_can,
+                gripper_endpoint=self.gripper_endpoint,
+            ),
+        )
+
+    def arm_config(self, arm_id: str) -> ArmConfig | None:
+        for arm in self.resolved_arms():
+            if arm.arm_id == arm_id:
+                return arm
+        return None
+
+    def follow_process_names(self) -> tuple[str, ...]:
+        return tuple(arm.process_name for arm in self.resolved_arms())
 
     @property
     def teleop_url(self) -> str:
@@ -540,6 +638,15 @@ class Config:
             DEFAULT_FOLLOW_SERVER_PORT,
         )
         follow_endpoint = format_endpoint(follow_host, follow_port)
+        default_right_port = (
+            DEFAULT_FOLLOW_RIGHT_PORT
+            if follow_port != DEFAULT_FOLLOW_RIGHT_PORT
+            else follow_port + 1
+        )
+        follow_right_host, follow_right_port = parse_endpoint(
+            _str(e, "FOLLOW_SERVER_RIGHT_ENDPOINT", f"{follow_host}:{default_right_port}"),
+            default_right_port,
+        )
 
         dual, single_upright = _mount_kind(e)
         dual_upright = dual and (
@@ -597,6 +704,8 @@ class Config:
             teleop_port=teleop_port,
             follow_host=follow_host,
             follow_port=follow_port,
+            follow_right_host=follow_right_host,
+            follow_right_port=follow_right_port,
             frame_warn_ms=_float(e, "FRAME_WARN_MS", 200.0),
             frame_fallback_ms=_float(e, "FRAME_FALLBACK_MS", 500.0),
             status_hz=_float(e, "STATUS_HZ", 10.0),
@@ -632,7 +741,13 @@ class Config:
                 e, "FOLLOW_SERVER_CTRL_MODE", DEFAULT_FOLLOW_CTRL_MODE
             ),
             follow_serial=_str(e, "FOLLOW_SERVER_SERIAL", "/dev/ttyACM0"),
+            follow_right_serial=_str(
+                e, "FOLLOW_SERVER_RIGHT_SERIAL", DEFAULT_FOLLOW_RIGHT_SERIAL
+            ),
             follow_can=_str(e, "FOLLOW_SERVER_CAN", "can0"),
+            follow_right_can=_str(
+                e, "FOLLOW_SERVER_RIGHT_CAN", DEFAULT_FOLLOW_RIGHT_CAN
+            ),
             gripper_can=gripper_can,
             gripper_endpoint=(
                 _str(e, "TELEOP_GRIPPER_REMOTE", f"{follow_host}:9003")
@@ -671,6 +786,7 @@ class Config:
             ),
             stop_processes_on_exit=_bool(e, "STOP_PROCESSES_ON_EXIT", True),
             zenoh_arm_id=_str(e, "ZENOH_ARM_ID", DEFAULT_ARM_ID),
+            zenoh_right_arm_id=_str(e, "ZENOH_RIGHT_ARM_ID", DEFAULT_RIGHT_ARM_ID),
             zenoh_mode=_zenoh_mode(e),
             zenoh_listen_endpoints=zenoh_listen,
             zenoh_connect_endpoints=_endpoints(e, "ZENOH_CONNECT_ENDPOINTS", ()),
@@ -684,6 +800,7 @@ class Config:
             manifest_path=_manifest_path(raw_env, explicit, manifest_path),
             base_env=raw_env,
         )
+        cfg = cfg.with_overrides(arms=cfg.resolved_arms())
         return cfg.with_overrides(processes=_build_processes(e, cfg))
 
 
@@ -776,9 +893,8 @@ def _build_processes(env: dict[str, str], cfg: Config) -> dict[str, ProcessSpec]
     if effector is not None:
         specs["effector"] = effector
     follow_dir = _repo_dir(env, "FOLLOW_REPO", FOLLOW_DIR)
-    follow = _follow_spec(env, cfg, follow_dir)
-    if follow is not None:
-        specs["follow_server"] = follow
+    for follow_name, follow_spec in _follow_specs(env, cfg, follow_dir).items():
+        specs[follow_name] = follow_spec
     gripper_srv = _gripper_server_spec(env, cfg, follow_dir)
     if gripper_srv is not None:
         specs[GRIPPER_SERVER_PROCESS] = gripper_srv
@@ -886,12 +1002,28 @@ def _launcher_argv(env: dict[str, str], cfg: Config, teleop_dir: Path) -> list[s
 
     arm_host = _arm_host(env, cfg.follow_endpoint)
     real_left = (env.get("TELEOP_REAL_LEFT") or "").strip()
+    real_right = (env.get("TELEOP_REAL_RIGHT") or "").strip()
     if arm_host:
-        if not dual and not single_upright:
+        if dual:
+            left_addr = real_left or cfg.follow_endpoint
+            if real_right:
+                right_addr = real_right
+            elif (
+                "TELEOP_ARM_HOST" in env
+                and "TELEOP_REAL" not in env
+                and arm_host != left_addr
+            ):
+                # 兼容旧 start.sh 写法：TELEOP_REAL_LEFT=9001 + TELEOP_ARM_HOST=9002
+                right_addr = arm_host
+            else:
+                right_addr = cfg.follow_right_endpoint
+            argv += ["--real", "--real-left", left_addr, "--real-right", right_addr]
+            real_left = ""
+        elif not single_upright:
             argv += ["--real", "--real-left", real_left or arm_host]
             real_left = ""
         else:
-            argv += ["--real", "--real-right", arm_host]
+            argv += ["--real", "--real-right", real_right or arm_host]
     if real_left:
         argv += ["--real-left", real_left]
 
@@ -1259,39 +1391,78 @@ def _resolve_effector_env(
     return kind, explicit, driver, remote, conflict
 
 
-def _follow_spec(
-    env: dict[str, str], cfg: Config, follow_dir: Path | None
+def _build_single_follow_spec(
+    env: dict[str, str],
+    arm: ArmConfig,
+    follow_dir: Path | None,
+    *,
+    custom_key: str,
 ) -> ProcessSpec | None:
-    custom = _split_cmd(env.get("FOLLOW_SERVER_CMD"))
+    custom = _split_cmd(env.get(custom_key))
     if custom:
         return ProcessSpec(
-            name="follow_server",
+            name=arm.process_name,
             argv=tuple(custom),
             cwd=_str(env, "FOLLOW_SERVER_CWD", "") or None,
         )
-    if env.get("FOLLOW_SERVER_CMD") is not None or follow_dir is None:
+    if env.get(custom_key) is not None or follow_dir is None:
         return None
 
     mode = _follow_mode(env)
     argv = [
         "bash", str(follow_dir / FOLLOW_LAUNCHERS[mode]),
         "--host", _str(env, "FOLLOW_SERVER_BIND_HOST", "127.0.0.1"),
-        "--tcp-port", str(cfg.follow_port),
+        "--tcp-port", str(arm.follow_port),
     ]
     if mode == "stm32":
-        argv += ["--mode", _str(env, "FOLLOW_SERVER_CTRL_MODE", DEFAULT_FOLLOW_CTRL_MODE),
-                 "--port", _str(env, "FOLLOW_SERVER_SERIAL", "/dev/ttyACM0")]
+        argv += [
+            "--mode", _str(env, "FOLLOW_SERVER_CTRL_MODE", DEFAULT_FOLLOW_CTRL_MODE),
+            "--port", arm.follow_serial,
+        ]
     else:
-        argv += ["--iface", _str(env, "FOLLOW_SERVER_CAN", "can0")]
+        argv += ["--iface", arm.follow_can]
         if _bool(env, "FOLLOW_SERVER_DRY_RUN", False):
             argv.append("--dry-run")
     return ProcessSpec(
-        name="follow_server",
+        name=arm.process_name,
         argv=tuple(argv),
         cwd=_str(env, "FOLLOW_SERVER_CWD", "") or None,
         kind=KIND_FOLLOW_STM32 if mode == "stm32" else KIND_FOLLOW_SDK,
         probe_script=str(follow_dir / FOLLOW_SCRIPTS[mode]),
     )
+
+
+def _follow_specs(
+    env: dict[str, str], cfg: Config, follow_dir: Path | None
+) -> dict[str, ProcessSpec]:
+    arms = cfg.resolved_arms()
+    if not cfg.is_dual:
+        spec = _build_single_follow_spec(
+            env, arms[0], follow_dir, custom_key="FOLLOW_SERVER_CMD"
+        )
+        return {arms[0].process_name: spec} if spec is not None else {}
+
+    # 双臂构型：FOLLOW_SERVER_CMD= 显式留空且没配左右独立命令时，整体关闭托管
+    has_side_cmd = (
+        env.get("FOLLOW_SERVER_LEFT_CMD") is not None
+        or env.get("FOLLOW_SERVER_RIGHT_CMD") is not None
+    )
+    if env.get("FOLLOW_SERVER_CMD") is not None and not _split_cmd(env.get("FOLLOW_SERVER_CMD")) and not has_side_cmd:
+        return {}
+
+    out: dict[str, ProcessSpec] = {}
+    for arm in arms:
+        side_key = "FOLLOW_SERVER_LEFT_CMD" if arm.side == "left" else "FOLLOW_SERVER_RIGHT_CMD"
+        if env.get(side_key) is not None:
+            key = side_key
+        elif arm.side == "left" and _split_cmd(env.get("FOLLOW_SERVER_CMD")):
+            key = "FOLLOW_SERVER_CMD"
+        else:
+            key = side_key
+        spec = _build_single_follow_spec(env, arm, follow_dir, custom_key=key)
+        if spec is not None:
+            out[arm.process_name] = spec
+    return out
 
 
 def _aggregator_spec(
@@ -1306,23 +1477,27 @@ def _aggregator_spec(
     if not launcher.exists():
         return None
 
-    device = cfg.follow_serial if cfg.follow_mode == "stm32" else cfg.follow_can
-    arm_spec = (
-        f"{cfg.zenoh_arm_id}={device}@{cfg.follow_endpoint}"
-        if device else f"{cfg.zenoh_arm_id}={cfg.follow_endpoint}"
-    )
-    gripper_spec = (
-        f"{cfg.zenoh_arm_id}={cfg.gripper_can}@{cfg.gripper_endpoint}"
-        if cfg.gripper_can and cfg.gripper_endpoint else "none"
-    )
     argv = [
         "bash", str(launcher),
         "--prefix", PREFIX,
         "--zenoh-mode", "client",
         "--zenoh-connect", cfg.aggregator_zenoh_endpoint,
-        "--arm", arm_spec,
-        "--gripper", gripper_spec,
     ]
+    gripper_specs: list[str] = []
+    for arm in cfg.resolved_arms():
+        device = arm.follow_serial if cfg.follow_mode == "stm32" else arm.follow_can
+        arm_spec = (
+            f"{arm.arm_id}={device}@{arm.follow_endpoint}"
+            if device else f"{arm.arm_id}={arm.follow_endpoint}"
+        )
+        argv += ["--arm", arm_spec]
+        if arm.gripper_can and arm.gripper_endpoint:
+            gripper_specs.append(f"{arm.arm_id}={arm.gripper_can}@{arm.gripper_endpoint}")
+    if not gripper_specs:
+        argv += ["--gripper", "none"]
+    else:
+        for g_spec in gripper_specs:
+            argv += ["--gripper", g_spec]
     if cfg.aggregator_publish_hz > 0:
         argv += ["--publish-hz", f"{cfg.aggregator_publish_hz:g}"]
     return ProcessSpec(

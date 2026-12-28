@@ -372,6 +372,30 @@ class ConfigOverridesTest(unittest.TestCase):
                 },
             )
 
+    def test_right_arm_settings_in_schema_and_overrides(self) -> None:
+        entries = {
+            entry["path"]: entry
+            for entry in settings.entries(Config(), {}, {}, {})
+        }
+        self.assertEqual(entries["follow.right_serial"]["value"], "/dev/ttyACM1")
+        self.assertEqual(entries["follow.right_serial"]["apply"], "restart")
+        self.assertTrue(entries["follow.right_serial"]["writable"])
+        self.assertEqual(entries["follow.right_can"]["value"], "can1")
+        self.assertEqual(entries["follow.right_can"]["apply"], "restart")
+        self.assertTrue(entries["follow.right_can"]["writable"])
+        self.assertEqual(entries["bridge.zenoh_right_arm_id"]["value"], "armB")
+        self.assertFalse(entries["bridge.zenoh_right_arm_id"]["writable"])
+
+        env = settings.apply_overrides_to_env(
+            {},
+            {
+                "follow.right_serial": "/dev/ttyUSB1",
+                "follow.right_can": "can2",
+            },
+        )
+        self.assertEqual(env["FOLLOW_SERVER_RIGHT_SERIAL"], "/dev/ttyUSB1")
+        self.assertEqual(env["FOLLOW_SERVER_RIGHT_CAN"], "can2")
+
 
 if __name__ == "__main__":
     unittest.main()

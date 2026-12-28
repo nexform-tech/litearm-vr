@@ -120,6 +120,20 @@ def _config_summary(cfg: Config, manifest: Manifest | None = None) -> dict[str, 
         if (manifest_eff is not None and manifest_eff.kind == "gripper")
         else ""
     )
+    arms_summary = (
+        manifest.view(cfg)
+        if manifest is not None
+        else [
+            {
+                "arm_id": arm.arm_id,
+                "side": arm.side,
+                "device": arm.follow_can if cfg.follow_mode == "sdk" else arm.follow_serial,
+                "follow": arm.follow_endpoint,
+                "process": arm.process_name,
+            }
+            for arm in cfg.resolved_arms()
+        ]
+    )
     return {
         "bridge": f"{cfg.bridge_host}:{cfg.bridge_port}",
         "zenoh_arm_id": cfg.zenoh_arm_id,
@@ -142,6 +156,7 @@ def _config_summary(cfg: Config, manifest: Manifest | None = None) -> dict[str, 
         "arm_mount": cfg.teleop_mount,
         "arm_device": (manifest_record.device if manifest_record else ""),
         "arm_gripper": arm_gripper,
+        "arms": arms_summary,
         "effector_kind": cfg.effector_kind,
         "log_level": cfg.log_level,
         "log_format": cfg.log_format,

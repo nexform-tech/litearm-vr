@@ -195,8 +195,12 @@ def describe(
             used_by.setdefault(alias, label)
 
     if manifest is not None:
-        record = manifest.record_for(cfg)
-        if record is not None:
+        if hasattr(manifest, "records_for"):
+            arm_records = manifest.records_for(cfg)
+        else:
+            single = manifest.record_for(cfg)
+            arm_records = [single] if single is not None else []
+        for record in arm_records:
             if record.device:
                 _mark(record.device, record.arm_id)
             eff = manifest.effector(record.arm_id) if hasattr(manifest, "effector") else None

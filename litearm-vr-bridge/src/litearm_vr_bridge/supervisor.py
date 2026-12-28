@@ -66,11 +66,17 @@ class ProcessSupervisor:
         log_dir: Path,
         on_exit: Callable[[str, int | None, bool], None] | None = None,
         stop_timeout_s: float = 5.0,
+        expected_names: tuple[str, ...] | list[str] | None = None,
     ) -> None:
         self._specs = dict(specs)
         self._log_dir = Path(log_dir)
         self._on_exit = on_exit
         self._stop_timeout_s = stop_timeout_s
+        self._expected_names: tuple[str, ...] = (
+            tuple(expected_names)
+            if expected_names is not None
+            else ("teleop", "follow_server", "status_aggregator")
+        )
         self._runtime: dict[str, ProcessRuntime] = {
             name: ProcessRuntime(spec=spec) for name, spec in self._specs.items()
         }
@@ -108,8 +114,7 @@ class ProcessSupervisor:
 
     def unconfigured(self) -> list[str]:
         """期望有、但没配命令的进程名（status 里报 unknown）。"""
-        known = ("teleop", "follow_server", "status_aggregator")
-        return [name for name in known if name not in self._specs]
+        return [name for name in self._expected_names if name not in self._specs]
 
     def respec(self, specs: dict[str, ProcessSpec]) -> None:
         """换一份命令行（臂映射确认后重建受管进程的命令）。
