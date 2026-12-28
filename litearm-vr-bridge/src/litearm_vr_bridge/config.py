@@ -47,6 +47,8 @@ __all__ = [
     "DEFAULT_FOLLOW_RIGHT_SERIAL",
     "DEFAULT_FOLLOW_RIGHT_CAN",
     "DEFAULT_GRIPPER_PORT",
+    "DEFAULT_GRIPPER_RIGHT_PORT",
+    "DEFAULT_GRIPPER_RIGHT_CAN",
     "DEFAULT_Q_HOME",
     "DEFAULT_SINGLE_Q_HOME",
     "DEFAULT_TCP_OFFSET",
@@ -101,6 +103,8 @@ DEFAULT_FOLLOW_RIGHT_SERIAL = "/dev/ttyACM1"
 DEFAULT_FOLLOW_RIGHT_CAN = "can1"
 DEFAULT_RIGHT_ARM_ID = "armB"
 DEFAULT_GRIPPER_PORT = 9003
+DEFAULT_GRIPPER_RIGHT_PORT = 9005
+DEFAULT_GRIPPER_RIGHT_CAN = "can1"
 DEFAULT_Q_HOME: tuple[float, ...] = (-1.5708, 0.6, 0.0, -1.7, 0.0, 0.0, 0.0)
 DEFAULT_SINGLE_Q_HOME: tuple[float, ...] = (0.0, -0.5, 0.0, -2.1, 0.0, 0.0, 0.0)
 DEFAULT_TCP_OFFSET: tuple[float, float, float] = (0.0, 0.0, 0.0)
@@ -258,6 +262,7 @@ class ArmConfig:
     process_name: str
     gripper_can: str = ""
     gripper_endpoint: str = ""
+    gripper_process_name: str = ""
 
     @property
     def follow_endpoint(self) -> str:
@@ -331,6 +336,7 @@ class Config:
     effector_explicit: bool = False
     effector_driver: str = ""
     effector_remote: str = ""
+    effector_right_remote: str = ""
     effector_conflict: str = ""
     teleop_tcp_offset: tuple[float, float, float] | None = None
     #: 夹爪 TCP 偏置覆盖（JSON 数组字符串）；空 = 回退 TELEOP_TCP_OFFSET / teleop.yaml
@@ -349,10 +355,14 @@ class Config:
     follow_right_serial: str = DEFAULT_FOLLOW_RIGHT_SERIAL
     follow_can: str = "can0"
     follow_right_can: str = DEFAULT_FOLLOW_RIGHT_CAN
-    #: 这条臂那个夹爪的 CAN 口（空 = 这条臂没有夹爪）
+    #: 单臂或双臂左臂夹爪的 CAN 口（空 = 该臂没有夹爪）
     gripper_can: str = ""
-    #: 夹爪服务端点（`host:port`）；空 = 没有夹爪
+    #: 双臂右臂夹爪的 CAN 口（空 = 右臂没有夹爪）
+    gripper_right_can: str = ""
+    #: 单臂或双臂左臂夹爪服务端点（`host:port`）；空 = 没有夹爪
     gripper_endpoint: str = ""
+    #: 双臂右臂夹爪服务端点（`host:port`）；空 = 右臂没有夹爪
+    gripper_right_endpoint: str = ""
     #: 单臂落在哪个槽（`left` / `right`）；双臂时空串（一条记录只能报一条臂）
     arm_side: str = "left"
     #: 显式臂清单（空时由 resolved_arms() 按构型推导：单臂 1 条，双臂 2 条）
@@ -440,6 +450,7 @@ class Config:
                     process_name=f"follow_server_{left_id}",
                     gripper_can=self.gripper_can,
                     gripper_endpoint=self.gripper_endpoint,
+                    gripper_process_name=f"{GRIPPER_SERVER_PROCESS}_{left_id}",
                 ),
                 ArmConfig(
                     arm_id=right_id,
@@ -449,6 +460,9 @@ class Config:
                     follow_serial=self.follow_right_serial,
                     follow_can=self.follow_right_can,
                     process_name=f"follow_server_{right_id}",
+                    gripper_can=self.gripper_right_can,
+                    gripper_endpoint=self.gripper_right_endpoint,
+                    gripper_process_name=f"{GRIPPER_SERVER_PROCESS}_{right_id}",
                 ),
             )
         return (
@@ -462,6 +476,7 @@ class Config:
                 process_name="follow_server",
                 gripper_can=self.gripper_can,
                 gripper_endpoint=self.gripper_endpoint,
+                gripper_process_name=GRIPPER_SERVER_PROCESS,
             ),
         )
 
@@ -473,6 +488,13 @@ class Config:
 
     def follow_process_names(self) -> tuple[str, ...]:
         return tuple(arm.process_name for arm in self.resolved_arms())
+
+    def gripper_process_names(self) -> tuple[str, ...]:
+        return tuple(
+            arm.gripper_process_name
+            or (f"{GRIPPER_SERVER_PROCESS}_{arm.arm_id}" if self.is_dual else GRIPPER_SERVER_PROCESS)
+            for arm in self.resolved_arms()
+        )
 
     @property
     def teleop_url(self) -> str:
@@ -691,8 +713,72 @@ class Config:
         )
         teleop_gripper = (eff_kind == "gripper")
         teleop_hand = (eff_kind == "hand")
-        explicit_gripper_can = (e.get("GRIPPER_CAN") or "").strip()
-        gripper_can = explicit_gripper_can or ("can0" if teleop_gripper else "")
+        raw_gripper_can = (e.get("GRIPPER_CAN") or "").strip()
+        left_grip_disabled = (
+            raw_gripper_can.lower() == "none"
+            or (teleop_gripper and eff_remote.lower() == "none")
+        )
+        if left_grip_disabled:
+            gripper_can = ""
+            gripper_endpoint = ""
+            if teleop_gripper:
+                eff_remote = "none"
+        else:
+            gripper_can = raw_gripper_can or ("can0" if teleop_gripper else "")
+            if gripper_can:
+                gripper_endpoint = (
+                    eff_remote
+                    if (teleop_gripper and eff_remote)
+                    else _str(e, "TELEOP_GRIPPER_REMOTE", f"{follow_host}:{DEFAULT_GRIPPER_PORT}")
+                )
+            else:
+                gripper_endpoint = ""
+
+        gripper_right_can = ""
+        gripper_right_endpoint = ""
+        eff_right_remote = ""
+        if dual:
+            left_grip_port = DEFAULT_GRIPPER_PORT
+            if gripper_endpoint:
+                try:
+                    _, left_grip_port = parse_endpoint(gripper_endpoint, DEFAULT_GRIPPER_PORT)
+                except ValueError:
+                    left_grip_port = DEFAULT_GRIPPER_PORT
+            default_right_grip_port = (
+                DEFAULT_GRIPPER_RIGHT_PORT
+                if left_grip_port != DEFAULT_GRIPPER_RIGHT_PORT
+                else left_grip_port + 1
+            )
+            default_right_grip_ep = format_endpoint(
+                follow_right_host, default_right_grip_port
+            )
+            raw_right_can = (e.get("GRIPPER_RIGHT_CAN") or "").strip()
+            raw_right_remote = (
+                e.get("EFFECTOR_RIGHT_REMOTE")
+                or e.get("TELEOP_GRIPPER_RIGHT_REMOTE")
+                or ""
+            ).strip()
+            right_grip_disabled = (
+                raw_right_can.lower() == "none"
+                or raw_right_remote.lower() == "none"
+            )
+            if right_grip_disabled:
+                gripper_right_can = ""
+                gripper_right_endpoint = ""
+                if teleop_gripper:
+                    eff_right_remote = "none"
+            elif teleop_gripper:
+                gripper_right_can = raw_right_can or DEFAULT_GRIPPER_RIGHT_CAN
+                eff_right_remote = raw_right_remote or default_right_grip_ep
+                gripper_right_endpoint = eff_right_remote
+            else:
+                gripper_right_can = raw_right_can
+                gripper_right_endpoint = (
+                    (raw_right_remote or default_right_grip_ep)
+                    if gripper_right_can else ""
+                )
+                if eff_kind not in ("", "none", "hand"):
+                    eff_right_remote = raw_right_remote
         zenoh_listen = _endpoints(
             e, "ZENOH_LISTEN_ENDPOINTS", ("tcp/0.0.0.0:7447",)
         )
@@ -726,6 +812,7 @@ class Config:
             effector_explicit=eff_explicit,
             effector_driver=eff_driver,
             effector_remote=eff_remote,
+            effector_right_remote=eff_right_remote,
             effector_conflict=eff_conflict,
             teleop_tcp_offset=_parse_tcp_offset(e.get("TELEOP_TCP_OFFSET")),
             gripper_tcp_offset=gripper_tcp_offset,
@@ -749,10 +836,9 @@ class Config:
                 e, "FOLLOW_SERVER_RIGHT_CAN", DEFAULT_FOLLOW_RIGHT_CAN
             ),
             gripper_can=gripper_can,
-            gripper_endpoint=(
-                _str(e, "TELEOP_GRIPPER_REMOTE", f"{follow_host}:9003")
-                if gripper_can else ""
-            ),
+            gripper_right_can=gripper_right_can,
+            gripper_endpoint=gripper_endpoint,
+            gripper_right_endpoint=gripper_right_endpoint,
             arm_side="" if dual else ("right" if single_upright else "left"),
             aggregator_publish_hz=_float(e, "AGGREGATOR_PUBLISH_HZ", 0.0),
             aggregator_zenoh_endpoint=_client_endpoint(zenoh_listen),
@@ -895,9 +981,8 @@ def _build_processes(env: dict[str, str], cfg: Config) -> dict[str, ProcessSpec]
     follow_dir = _repo_dir(env, "FOLLOW_REPO", FOLLOW_DIR)
     for follow_name, follow_spec in _follow_specs(env, cfg, follow_dir).items():
         specs[follow_name] = follow_spec
-    gripper_srv = _gripper_server_spec(env, cfg, follow_dir)
-    if gripper_srv is not None:
-        specs[GRIPPER_SERVER_PROCESS] = gripper_srv
+    for grip_name, grip_spec in _gripper_server_specs(env, cfg, follow_dir).items():
+        specs[grip_name] = grip_spec
     aggregator = _aggregator_spec(env, cfg, follow_dir)
     if aggregator is not None:
         specs["status_aggregator"] = aggregator
@@ -1037,7 +1122,11 @@ def _teleop_effector_flags(env: dict[str, str], cfg: Config) -> list[str]:
     kind = cfg.effector_kind
     if kind == "gripper":
         remote = cfg.effector_remote or _str(env, "TELEOP_GRIPPER_REMOTE", f"{cfg.follow_host}:9003")
-        return ["--no-spawn-effector", "--gripper", "--gripper-remote", remote, "--no-hand"]
+        out = ["--no-spawn-effector", "--gripper", "--gripper-remote", remote]
+        if cfg.is_dual and cfg.effector_right_remote:
+            out += ["--gripper-right-remote", cfg.effector_right_remote]
+        out.append("--no-hand")
+        return out
     if kind == "hand":
         remote = cfg.effector_remote or _str(env, "TELEOP_HAND_REMOTE", f"{cfg.follow_host}:9004")
         return ["--no-spawn-effector", "--hand", "--hand-remote", remote, "--no-gripper"]
@@ -1047,6 +1136,8 @@ def _teleop_effector_flags(env: dict[str, str], cfg: Config) -> list[str]:
             out += ["--effector-driver", cfg.effector_driver]
         if cfg.effector_remote:
             out += ["--effector-remote", cfg.effector_remote]
+        if cfg.is_dual and cfg.effector_right_remote:
+            out += ["--effector-right-remote", cfg.effector_right_remote]
         return out
     if cfg.effector_explicit:
         return ["--no-spawn-effector", "--no-gripper", "--no-hand", "--no-effector"]
@@ -1090,6 +1181,8 @@ def _effector_spec(
         argv += ["--effector-driver", cfg.effector_driver]
     if cfg.effector_remote:
         argv += ["--effector-remote", cfg.effector_remote]
+    if cfg.is_dual and cfg.effector_right_remote:
+        argv += ["--effector-right-remote", cfg.effector_right_remote]
     return ProcessSpec(
         name="effector",
         argv=tuple(argv),
@@ -1106,13 +1199,15 @@ def reconfigure_effector(
     kind: str,
     driver: str = "",
     remote: str = "",
+    right_remote: str = "",
     tcp_offset: tuple[float, float, float] | None = None,
 ) -> Config:
-    """Rebuild `teleop` and `effector` specs in-memory for a runtime effector switch."""
+    """Rebuild `teleop`, `effector`, and `gripper_server*` specs in-memory for a runtime switch."""
     norm_kind = (kind or "none").strip() or "none"
     if norm_kind.lower() == "none":
         norm_kind = "none"
-    env = dict(cfg.base_env or {})
+    merged_base = settings.apply_overrides_to_env(dict(cfg.base_env or {}), cfg.overrides)
+    env, _ = _absorb_legacy_env(merged_base)
     env["EFFECTOR_KIND"] = norm_kind
     env["TELEOP_GRIPPER"] = "1" if norm_kind == "gripper" else "0"
     env["TELEOP_HAND"] = "1" if norm_kind == "hand" else "0"
@@ -1126,6 +1221,11 @@ def reconfigure_effector(
             env["TELEOP_GRIPPER_REMOTE"] = remote
         elif norm_kind == "hand":
             env["TELEOP_HAND_REMOTE"] = remote
+    if right_remote:
+        env["EFFECTOR_RIGHT_REMOTE"] = right_remote
+        if norm_kind == "gripper":
+            env["TELEOP_GRIPPER_RIGHT_REMOTE"] = right_remote
+
     eff_remote = remote
     if not eff_remote:
         if norm_kind == "gripper":
@@ -1141,15 +1241,67 @@ def reconfigure_effector(
         next_tcp = cfg.teleop_tcp_offset
         next_tcp_runtime = cfg.teleop_tcp_offset_runtime
 
-    next_gripper_can = (env.get("GRIPPER_CAN") or "").strip()
-    if norm_kind == "gripper":
-        next_gripper_can = next_gripper_can or cfg.gripper_can or "can0"
+    raw_left_can = (env.get("GRIPPER_CAN") or "").strip()
+    left_disabled = (
+        raw_left_can.lower() == "none"
+        or (norm_kind == "gripper" and eff_remote.lower() == "none")
+    )
+    if left_disabled:
+        next_gripper_can = ""
+        next_gripper_endpoint = ""
+        if norm_kind == "gripper":
+            eff_remote = "none"
+    elif norm_kind == "gripper":
+        next_gripper_can = raw_left_can or cfg.gripper_can or "can0"
         next_gripper_endpoint = eff_remote
     else:
+        next_gripper_can = raw_left_can
         next_gripper_endpoint = (
             _str(env, "TELEOP_GRIPPER_REMOTE", f"{cfg.follow_host}:{DEFAULT_GRIPPER_PORT}")
             if next_gripper_can else ""
         )
+
+    next_right_can = ""
+    next_right_endpoint = ""
+    eff_right_remote = ""
+    if cfg.is_dual:
+        left_grip_port = DEFAULT_GRIPPER_PORT
+        if next_gripper_endpoint:
+            try:
+                _, left_grip_port = parse_endpoint(next_gripper_endpoint, DEFAULT_GRIPPER_PORT)
+            except ValueError:
+                left_grip_port = DEFAULT_GRIPPER_PORT
+        default_right_port = (
+            DEFAULT_GRIPPER_RIGHT_PORT
+            if left_grip_port != DEFAULT_GRIPPER_RIGHT_PORT
+            else left_grip_port + 1
+        )
+        default_right_ep = format_endpoint(cfg.follow_right_host, default_right_port)
+        raw_right_can = (env.get("GRIPPER_RIGHT_CAN") or "").strip()
+        raw_right_remote = (
+            right_remote
+            or (env.get("EFFECTOR_RIGHT_REMOTE") or env.get("TELEOP_GRIPPER_RIGHT_REMOTE") or "").strip()
+        )
+        right_disabled = (
+            raw_right_can.lower() == "none"
+            or raw_right_remote.lower() == "none"
+        )
+        if right_disabled:
+            next_right_can = ""
+            next_right_endpoint = ""
+            if norm_kind == "gripper":
+                eff_right_remote = "none"
+        elif norm_kind == "gripper":
+            next_right_can = raw_right_can or cfg.gripper_right_can or DEFAULT_GRIPPER_RIGHT_CAN
+            eff_right_remote = raw_right_remote or cfg.gripper_right_endpoint or default_right_ep
+            next_right_endpoint = eff_right_remote
+        else:
+            next_right_can = raw_right_can
+            next_right_endpoint = (
+                (raw_right_remote or default_right_ep) if next_right_can else ""
+            )
+            if norm_kind not in ("", "none", "hand"):
+                eff_right_remote = raw_right_remote
 
     updated = replace(
         cfg,
@@ -1157,15 +1309,20 @@ def reconfigure_effector(
         effector_explicit=True,
         effector_driver=driver,
         effector_remote=(eff_remote if norm_kind != "none" else ""),
+        effector_right_remote=(eff_right_remote if norm_kind != "none" else ""),
         effector_conflict="",
         teleop_gripper=(norm_kind == "gripper"),
         teleop_hand=(norm_kind == "hand"),
         gripper_can=next_gripper_can,
+        gripper_right_can=next_right_can,
         gripper_endpoint=next_gripper_endpoint,
+        gripper_right_endpoint=next_right_endpoint,
+        arms=(),
         teleop_tcp_offset=next_tcp,  # type: ignore[arg-type]
         teleop_tcp_offset_runtime=next_tcp_runtime,
         base_env=env,
     )
+    updated = replace(updated, arms=updated.resolved_arms())
     teleop_dir = _repo_dir(env, "TELEOP_REPO", TELEOP_DIR)
     follow_dir = _repo_dir(env, "FOLLOW_REPO", FOLLOW_DIR)
     specs = dict(updated.processes)
@@ -1175,10 +1332,10 @@ def reconfigure_effector(
         specs["effector"] = eff
     else:
         specs.pop("effector", None)
-    if (grip_srv := _gripper_server_spec(env, updated, follow_dir)) is not None:
-        specs[GRIPPER_SERVER_PROCESS] = grip_srv
-    else:
-        specs.pop(GRIPPER_SERVER_PROCESS, None)
+    for old_grip in {GRIPPER_SERVER_PROCESS, *cfg.gripper_process_names(), *updated.gripper_process_names()}:
+        specs.pop(old_grip, None)
+    for grip_name, grip_spec in _gripper_server_specs(env, updated, follow_dir).items():
+        specs[grip_name] = grip_spec
     return replace(updated, processes=specs)
 
 
@@ -1213,6 +1370,10 @@ def rebuild_teleop_spec(
                 e["TELEOP_GRIPPER_REMOTE"] = cfg.effector_remote
             elif cfg.effector_kind == "hand":
                 e["TELEOP_HAND_REMOTE"] = cfg.effector_remote
+        if cfg.effector_right_remote:
+            e["EFFECTOR_RIGHT_REMOTE"] = cfg.effector_right_remote
+            if cfg.effector_kind == "gripper":
+                e["TELEOP_GRIPPER_RIGHT_REMOTE"] = cfg.effector_right_remote
     if cfg.teleop_q_home:
         e["TELEOP_Q_HOME"] = cfg.teleop_q_home
     else:
@@ -1508,28 +1669,43 @@ def _aggregator_spec(
     )
 
 
-def _gripper_child_env(env: dict[str, str]) -> dict[str, str]:
+def _gripper_child_env(env: dict[str, str], *, side: str = "") -> dict[str, str]:
     out = _child_env(env)
-    for key in ("LITEGRIP_SDK", "LITEGRIP_CALIB"):
-        value = (env.get(key) or "").strip()
-        if value:
-            out[key] = value
+    sdk = (env.get("LITEGRIP_SDK") or "").strip()
+    if sdk:
+        out["LITEGRIP_SDK"] = sdk
+    calib = ""
+    if side == "right":
+        calib = (env.get("LITEGRIP_RIGHT_CALIB") or "").strip()
+    elif side == "left":
+        calib = (env.get("LITEGRIP_LEFT_CALIB") or "").strip()
+    if not calib:
+        calib = (env.get("LITEGRIP_CALIB") or "").strip()
+    if calib:
+        out["LITEGRIP_CALIB"] = calib
     return out
 
 
-def _gripper_server_spec(
-    env: dict[str, str], cfg: Config, follow_dir: Path | None
+def _build_single_gripper_spec(
+    env: dict[str, str],
+    cfg: Config,
+    arm: ArmConfig,
+    follow_dir: Path | None,
+    *,
+    custom_key: str,
 ) -> ProcessSpec | None:
-    custom = _split_cmd(env.get("GRIPPER_SERVER_CMD"))
+    proc_name = arm.gripper_process_name or GRIPPER_SERVER_PROCESS
+    side_tag = arm.side if cfg.is_dual else ""
+    custom = _split_cmd(env.get(custom_key))
     if custom:
         return ProcessSpec(
-            name=GRIPPER_SERVER_PROCESS,
+            name=proc_name,
             argv=tuple(custom),
             cwd=_str(env, "GRIPPER_SERVER_CWD", "") or None,
-            env=_gripper_child_env(env),
+            env=_gripper_child_env(env, side=side_tag),
             kind=KIND_CUSTOM,
         )
-    if env.get("GRIPPER_SERVER_CMD") is not None:
+    if env.get(custom_key) is not None:
         return None
     if cfg.effector_conflict or cfg.effector_kind != "gripper":
         return None
@@ -1539,41 +1715,117 @@ def _gripper_server_spec(
     if not launcher.exists():
         return None
 
-    endpoint = (
-        cfg.effector_remote
-        or cfg.gripper_endpoint
-        or f"{cfg.follow_host}:{DEFAULT_GRIPPER_PORT}"
+    if cfg.is_dual:
+        if not arm.gripper_can or not arm.gripper_endpoint:
+            return None
+        endpoint = arm.gripper_endpoint
+    else:
+        endpoint = (
+            cfg.effector_remote
+            or arm.gripper_endpoint
+            or cfg.gripper_endpoint
+            or f"{cfg.follow_host}:{DEFAULT_GRIPPER_PORT}"
+        )
+        if not endpoint or endpoint.lower() == "none":
+            return None
+        if not arm.gripper_can and (env.get("GRIPPER_CAN") or "").strip().lower() == "none":
+            return None
+
+    default_port = (
+        DEFAULT_GRIPPER_RIGHT_PORT
+        if (cfg.is_dual and arm.side == "right")
+        else DEFAULT_GRIPPER_PORT
     )
     try:
-        host, port = parse_endpoint(endpoint, DEFAULT_GRIPPER_PORT)
+        host, port = parse_endpoint(endpoint, default_port)
     except ValueError:
         return None
     if not is_local_host(host):
         return None
 
+    default_can = (
+        DEFAULT_GRIPPER_RIGHT_CAN
+        if (cfg.is_dual and arm.side == "right")
+        else "can0"
+    )
     argv = [
         "bash", str(launcher),
-        "--can", cfg.gripper_can or "can0",
+        "--can", arm.gripper_can or default_can,
         "--host", _str(env, "GRIPPER_SERVER_BIND_HOST", "127.0.0.1"),
         "--port", str(port),
     ]
-    can_id = (env.get("GRIPPER_CAN_ID") or "").strip()
+
+    def _side_opt(base_key: str, right_key: str, left_key: str) -> str:
+        if cfg.is_dual and arm.side == "right":
+            val = (env.get(right_key) or "").strip()
+            if val:
+                return val
+        elif cfg.is_dual and arm.side == "left":
+            val = (env.get(left_key) or "").strip()
+            if val:
+                return val
+        return (env.get(base_key) or "").strip()
+
+    can_id = _side_opt("GRIPPER_CAN_ID", "GRIPPER_RIGHT_CAN_ID", "GRIPPER_LEFT_CAN_ID")
     if can_id:
         argv += ["--can-id", can_id]
-    mount = (env.get("GRIPPER_MOUNT") or "").strip().lower()
+    mount = _side_opt("GRIPPER_MOUNT", "GRIPPER_RIGHT_MOUNT", "GRIPPER_LEFT_MOUNT").lower()
     if mount in ("normal", "reverse"):
         argv += ["--mount", mount]
-    calib = (env.get("GRIPPER_CALIB") or "").strip()
+    calib = _side_opt("GRIPPER_CALIB", "GRIPPER_RIGHT_CALIB", "GRIPPER_LEFT_CALIB")
     if calib:
         argv += ["--calib", calib]
     return ProcessSpec(
-        name=GRIPPER_SERVER_PROCESS,
+        name=proc_name,
         argv=tuple(argv),
         cwd=_str(env, "GRIPPER_SERVER_CWD", "") or None,
-        env=_gripper_child_env(env),
+        env=_gripper_child_env(env, side=side_tag),
         kind=KIND_GRIPPER,
         probe_script=str(follow_dir / DEFAULT_GRIPPER_SCRIPT),
     )
+
+
+def _gripper_server_specs(
+    env: dict[str, str], cfg: Config, follow_dir: Path | None
+) -> dict[str, ProcessSpec]:
+    arms = cfg.resolved_arms()
+    if not cfg.is_dual:
+        spec = _build_single_gripper_spec(
+            env, cfg, arms[0], follow_dir, custom_key="GRIPPER_SERVER_CMD"
+        )
+        return {spec.name: spec} if spec is not None else {}
+
+    # 双臂构型：GRIPPER_SERVER_CMD= 显式留空且没配左右独立命令时，整体关闭托管
+    has_side_cmd = (
+        env.get("GRIPPER_SERVER_LEFT_CMD") is not None
+        or env.get("GRIPPER_SERVER_RIGHT_CMD") is not None
+    )
+    if (
+        env.get("GRIPPER_SERVER_CMD") is not None
+        and not _split_cmd(env.get("GRIPPER_SERVER_CMD"))
+        and not has_side_cmd
+    ):
+        return {}
+
+    out: dict[str, ProcessSpec] = {}
+    for arm in arms:
+        side_key = (
+            "GRIPPER_SERVER_LEFT_CMD"
+            if arm.side == "left"
+            else "GRIPPER_SERVER_RIGHT_CMD"
+        )
+        if env.get(side_key) is not None:
+            key = side_key
+        elif arm.side == "left" and _split_cmd(env.get("GRIPPER_SERVER_CMD")):
+            key = "GRIPPER_SERVER_CMD"
+        else:
+            key = side_key
+        spec = _build_single_gripper_spec(
+            env, cfg, arm, follow_dir, custom_key=key
+        )
+        if spec is not None:
+            out[spec.name] = spec
+    return out
 
 
 def _child_env(env: dict[str, str]) -> dict[str, str]:

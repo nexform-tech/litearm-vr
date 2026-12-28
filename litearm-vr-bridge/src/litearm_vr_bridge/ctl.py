@@ -96,6 +96,8 @@ async def ctl_up(cfg: Config, timeout_s: float) -> Result:
                     payload["effector_driver"] = cfg.effector_driver
                 if cfg.effector_remote:
                     payload["effector_remote"] = cfg.effector_remote
+                if getattr(cfg, "is_dual", False) and getattr(cfg, "effector_right_remote", ""):
+                    payload["effector_right_remote"] = cfg.effector_right_remote
             if getattr(cfg, "teleop_tcp_offset", None) is not None:
                 payload["tcp_offset"] = list(cfg.teleop_tcp_offset)
             if cfg.record_telemetry:
@@ -153,6 +155,17 @@ async def ctl_down(cfg: Config, timeout_s: float) -> Result:
             )
 
             snap_procs = (baseline or {}).get("processes") or {}
+            gripper_names: list[str] = []
+            for pname in (
+                *cfg.gripper_process_names(),
+                *(
+                    k
+                    for k in snap_procs
+                    if k == "gripper_server" or k.startswith("gripper_server_")
+                ),
+            ):
+                if pname not in gripper_names:
+                    gripper_names.append(pname)
             follow_names: list[str] = []
             for pname in (
                 *cfg.follow_process_names(),
@@ -161,7 +174,7 @@ async def ctl_down(cfg: Config, timeout_s: float) -> Result:
                 if pname not in follow_names:
                     follow_names.append(pname)
             # 停的顺序：先独立末端节点与 teleop，再夹爪服务与跟随服务，最后汇总
-            for name in ("effector", "teleop", "gripper_server", *follow_names, "status_aggregator"):
+            for name in ("effector", "teleop", *gripper_names, *follow_names, "status_aggregator"):
                 if name not in cfg.processes and snap_procs.get(name) in (None, "unknown", "stopped"):
                     continue
                 await ws.send(

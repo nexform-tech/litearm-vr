@@ -188,6 +188,41 @@ class EffectorResolutionTest(unittest.TestCase):
         with self.assertRaises(EffectorConfigError):
             resolve_effector_selection({"effector": {"gripper_remote": None}}, cli_gripper=True)
 
+    def test_dual_arm_gripper_resolution_and_single_arm_upright_compat(self) -> None:
+        cfg = load_cfg()
+        # Dual-arm defaults route left to :9003 and right to :9005.
+        dual_grip = resolve_effector_selection(cfg, cli_gripper=True, dual=True)
+        self.assertEqual(dual_grip.kind, "gripper")
+        self.assertEqual(dual_grip.remote, "127.0.0.1:9003")
+        self.assertEqual(dual_grip.right_remote, "127.0.0.1:9005")
+
+        # Single-arm upright (dual=False) must NOT pick up gripper_right_remote (:9005).
+        single_grip = resolve_effector_selection(cfg, cli_gripper=True, dual=False)
+        self.assertEqual(single_grip.remote, "127.0.0.1:9003")
+        self.assertIsNone(single_grip.right_remote)
+
+        # Explicit "none" disables right arm only or left arm only.
+        left_only = resolve_effector_selection(
+            cfg, cli_gripper=True, cli_gripper_right_remote="none", dual=True
+        )
+        self.assertEqual(left_only.remote, "127.0.0.1:9003")
+        self.assertEqual(left_only.right_remote, "none")
+
+        right_only = resolve_effector_selection(
+            cfg, cli_gripper=True, cli_gripper_remote="none", dual=True
+        )
+        self.assertEqual(right_only.remote, "none")
+        self.assertEqual(right_only.right_remote, "127.0.0.1:9005")
+
+        with self.assertRaises(EffectorConfigError):
+            resolve_effector_selection(
+                cfg,
+                cli_gripper=True,
+                cli_gripper_remote="none",
+                cli_gripper_right_remote="none",
+                dual=True,
+            )
+
 
 class EffectorDriversAndControllerTest(unittest.TestCase):
     def test_gripper_and_hand_tcp_drivers(self) -> None:
@@ -200,18 +235,75 @@ class EffectorDriversAndControllerTest(unittest.TestCase):
         self.assertTrue(ok)
         g_drv.close("left")
         g_drv.open("left")
-        msgs = srv.wait_count(2)
-        self.assertEqual(msgs[:2], [{"cmd": "close"}, {"cmd": "open"}])
+        # Single-arm upright uses side="right" against the single primary endpoint.
+        g_drv.close("right")
+        msgs = srv.wait_count(3)
+        self.assertEqual(msgs[:3], [{"cmd": "close"}, {"cmd": "open"}, {"cmd": "close"}])
 
         h_drv = HandTcpDriver(srv.addr)
         self.addCleanup(h_drv.shutdown)
         h_drv.close("right")
         h_drv.open("right")
-        msgs = srv.wait_count(4)
+        msgs = srv.wait_count(5)
         self.assertEqual(
-            msgs[2:4],
+            msgs[3:5],
             [{"cmd": "close", "side": "right"}, {"cmd": "open", "side": "right"}],
         )
+
+    def test_dual_arm_gripper_driver_routes_left_and_right_independently(self) -> None:
+        srv_left = _MockTcpLineServer()
+        srv_right = _MockTcpLineServer()
+        self.addCleanup(srv_left.close)
+        self.addCleanup(srv_right.close)
+
+        drv = load_driver("gripper", remote=srv_left.addr, right_remote=srv_right.addr)
+        self.addCleanup(drv.shutdown)
+        ok, detail = drv.check_health()
+        self.assertTrue(ok, detail)
+        self.assertIn("left=", detail)
+        self.assertIn("right=", detail)
+
+        ctrl = EffectorController(
+            drv, sides=("left", "right"), debounce_s=0.05, min_close_s=0.5
+        )
+        # Left trigger only -> only left server receives close/open.
+        ctrl.handle_frame({"leftController": {"tracked": True, "trigger": 0.9}}, now=1.00)
+        ctrl.handle_frame({"leftController": {"tracked": True, "trigger": 0.9}}, now=1.06)
+        self.assertEqual(srv_left.wait_count(1), [{"cmd": "close"}])
+        self.assertEqual(srv_right.messages, [])
+
+        # Right trigger only -> only right server receives close/open.
+        ctrl.handle_frame({"rightController": {"tracked": True, "trigger": 0.9}}, now=1.10)
+        ctrl.handle_frame({"rightController": {"tracked": True, "trigger": 0.9}}, now=1.16)
+        self.assertEqual(srv_right.wait_count(1), [{"cmd": "close"}])
+        self.assertEqual(len(srv_left.messages), 1)
+
+        ctrl.handle_frame({"leftController": {"tracked": True, "trigger": 0.0}}, now=1.60)
+        ctrl.handle_frame({"leftController": {"tracked": True, "trigger": 0.0}}, now=1.66)
+        self.assertEqual(srv_left.wait_count(2), [{"cmd": "close"}, {"cmd": "open"}])
+        self.assertEqual(len(srv_right.messages), 1)
+
+        ctrl.handle_frame({"rightController": {"tracked": True, "trigger": 0.0}}, now=1.70)
+        ctrl.handle_frame({"rightController": {"tracked": True, "trigger": 0.0}}, now=1.76)
+        self.assertEqual(srv_right.wait_count(2), [{"cmd": "close"}, {"cmd": "open"}])
+
+        # Explicit right_remote="none" disables right side without leaking into left.
+        left_only_drv = GripperTcpDriver(srv_left.addr, right_remote="none")
+        self.addCleanup(left_only_drv.shutdown)
+        before_left = len(srv_left.messages)
+        left_only_drv.close("right")
+        left_only_drv.open("right")
+        self.assertEqual(len(srv_left.messages), before_left)
+
+        # Unreachable right endpoint fails combined health check.
+        partial_drv = GripperTcpDriver(
+            srv_left.addr, right_remote=f"127.0.0.1:{_free_closed_port()}"
+        )
+        self.addCleanup(partial_drv.shutdown)
+        ok_p, detail_p = partial_drv.check_health()
+        self.assertFalse(ok_p)
+        self.assertIn("left=", detail_p)
+        self.assertIn("right=", detail_p)
 
     def test_unreachable_health_check_warns_without_raising(self) -> None:
         drv = GripperTcpDriver(f"127.0.0.1:{_free_closed_port()}")

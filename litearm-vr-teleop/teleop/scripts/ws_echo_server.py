@@ -960,6 +960,8 @@ def _build_parser():
                     help="兼容参数：透传给独立 effector_node.py")
     ap.add_argument("--effector-remote", default=argparse.SUPPRESS, metavar="TARGET",
                     help="兼容参数：透传给独立 effector_node.py")
+    ap.add_argument("--effector-right-remote", default=argparse.SUPPRESS, metavar="TARGET",
+                    help="兼容参数：双臂右臂末端服务地址（透传给独立 effector_node.py）")
     ap.add_argument("--spawn-effector", action=argparse.BooleanOptionalAction,
                     default=argparse.SUPPRESS,
                     help="兼容参数（本服务不直接拉起 effector_node.py）")
@@ -972,7 +974,9 @@ def _build_parser():
                     default=argparse.SUPPRESS,
                     help="末端预设=夹爪（自动选择 effector.gripper_tcp_offset；控制由独立 effector_node.py 执行）")
     ap.add_argument("--gripper-remote", default=argparse.SUPPRESS,
-                    help="夹爪服务 gripper_server.py 地址 host:port（供独立节点与启动校验用）")
+                    help="夹爪服务 gripper_server.py 地址 host:port（单臂或双臂左臂；供独立节点与启动校验用）")
+    ap.add_argument("--gripper-right-remote", default=argparse.SUPPRESS,
+                    help="双臂右臂夹爪服务 gripper_server.py 地址 host:port（dual 模式下供独立节点与启动校验用）")
     ap.add_argument("--trigger-threshold", type=float, default=argparse.SUPPRESS,
                     help="兼容配置项（由独立 effector_node.py 读取）")
     ap.add_argument("--debounce-s", type=float, default=argparse.SUPPRESS,
@@ -1018,10 +1022,12 @@ _OPTION_PATHS = {
     "effector": "effector.kind",
     "effector_driver": "effector.driver",
     "effector_remote": "effector.remote",
+    "effector_right_remote": "effector.right_remote",
     "hand": "effector.hand",
     "hand_remote": "effector.hand_remote",
     "gripper": "effector.gripper",
     "gripper_remote": "effector.gripper_remote",
+    "gripper_right_remote": "effector.gripper_right_remote",
     "trigger_threshold": "controller.trigger_threshold",
     "debounce_s": "controller.debounce_s",
     "min_close_s": "controller.min_close_s",
@@ -1056,10 +1062,13 @@ if __name__ == "__main__":
             cli_hand=getattr(args, "hand", None),
             cli_driver=getattr(args, "effector_driver", None),
             cli_remote=getattr(args, "effector_remote", None),
+            cli_right_remote=getattr(args, "effector_right_remote", None),
             cli_gripper_remote=getattr(args, "gripper_remote", None),
+            cli_gripper_right_remote=getattr(args, "gripper_right_remote", None),
             cli_hand_remote=getattr(args, "hand_remote", None),
             cli_tcp_offset=getattr(args, "tcp_offset", None),
             default_tcp_offset=tuple(DEFAULT_TCP_OFFSET),
+            dual=getattr(args, "dual", None),
         )
     except EffectorConfigError as err:
         parser.error(str(err))

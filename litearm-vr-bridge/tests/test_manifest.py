@@ -430,6 +430,141 @@ class ManifestTest(unittest.TestCase):
             ],
         )
 
+    def test_dual_mount_grippers_load_validate_and_rewrite_processes(self) -> None:
+        from litearm_vr_bridge.config import KIND_EFFECTOR, KIND_GRIPPER, KIND_TELEOP
+
+        dual_cfg = Config(
+            zenoh_arm_id="armA",
+            zenoh_right_arm_id="armB",
+            teleop_mount="dual_side",
+            arm_side="",
+            follow_mode="stm32",
+            follow_serial="/dev/ttyACM0",
+            follow_right_serial="/dev/ttyACM1",
+            effector_kind="gripper",
+            effector_remote="127.0.0.1:9003",
+            effector_right_remote="127.0.0.1:9005",
+            gripper_can="can0",
+            gripper_right_can="can1",
+            gripper_endpoint="127.0.0.1:9003",
+            gripper_right_endpoint="127.0.0.1:9005",
+            manifest_path=self.path,
+            processes={
+                "follow_server_armA": ProcessSpec(
+                    name="follow_server_armA",
+                    argv=("bash", "run_stm32_server.sh", "--port", "/dev/ttyACM0"),
+                    kind=KIND_FOLLOW_STM32,
+                ),
+                "follow_server_armB": ProcessSpec(
+                    name="follow_server_armB",
+                    argv=("bash", "run_stm32_server.sh", "--port", "/dev/ttyACM1"),
+                    kind=KIND_FOLLOW_STM32,
+                ),
+                "gripper_server_armA": ProcessSpec(
+                    name="gripper_server_armA",
+                    argv=("bash", "run_gripper_server.sh", "--can", "can0", "--host", "127.0.0.1", "--port", "9003"),
+                    kind=KIND_GRIPPER,
+                ),
+                "gripper_server_armB": ProcessSpec(
+                    name="gripper_server_armB",
+                    argv=("bash", "run_gripper_server.sh", "--can", "can1", "--host", "127.0.0.1", "--port", "9005"),
+                    kind=KIND_GRIPPER,
+                ),
+                "effector": ProcessSpec(
+                    name="effector",
+                    argv=(
+                        "python3", "effector_node.py", "--dual", "--effector", "gripper",
+                        "--effector-remote", "127.0.0.1:9003",
+                        "--effector-right-remote", "127.0.0.1:9005",
+                    ),
+                    kind=KIND_EFFECTOR,
+                ),
+                "teleop": ProcessSpec(
+                    name="teleop",
+                    argv=(
+                        "python3", "run_teleop_webxr.py", "--dual", "--gripper",
+                        "--gripper-remote", "127.0.0.1:9003",
+                        "--gripper-right-remote", "127.0.0.1:9005",
+                    ),
+                    kind=KIND_TELEOP,
+                ),
+                "status_aggregator": ProcessSpec(
+                    name="status_aggregator",
+                    argv=(
+                        "bash", "run_status_aggregator.sh",
+                        "--arm", "armA=/dev/ttyACM0@127.0.0.1:9001",
+                        "--arm", "armB=/dev/ttyACM1@127.0.0.1:9002",
+                        "--gripper", "armA=can0@127.0.0.1:9003",
+                        "--gripper", "armB=can1@127.0.0.1:9005",
+                    ),
+                    kind=KIND_AGGREGATOR,
+                ),
+            },
+        )
+        manifest = Manifest.load(dual_cfg)
+        self.assertEqual(manifest.effector("armA").device, "can0")
+        self.assertEqual(manifest.effector("armB").device, "can1")
+        self.assertEqual(manifest.effector("armB").endpoint, "127.0.0.1:9005")
+
+        # Duplicate gripper CAN across armA and armB is rejected.
+        with self.assertRaises(ManifestError):
+            manifest.prepare({}, {"armB": "can0"})
+
+        # Duplicate gripper endpoint across armA and armB is rejected.
+        with self.assertRaises(ManifestError):
+            manifest.prepare(
+                {},
+                effectors={"armB": {"kind": "gripper", "device": "can1", "endpoint": "127.0.0.1:9003"}},
+            )
+
+        # Updating both arms rewrites both gripper_server_* specs, effector, teleop, and status_aggregator.
+        changed, prepared = manifest.prepare(
+            {},
+            effectors={
+                "armA": {"kind": "gripper", "device": "can2", "endpoint": "127.0.0.1:9103"},
+                "armB": {"kind": "gripper", "device": "can3", "endpoint": "127.0.0.1:9105"},
+            },
+        )
+        self.assertEqual(changed, ["armA", "armB"])
+        manifest.save(prepared)
+        manifest.commit(prepared)
+
+        specs = manifest.apply_to_processes(dual_cfg)
+        ga = specs["gripper_server_armA"].argv
+        gb = specs["gripper_server_armB"].argv
+        self.assertEqual(ga[ga.index("--can") + 1], "can2")
+        self.assertEqual(ga[ga.index("--port") + 1], "9103")
+        self.assertEqual(gb[gb.index("--can") + 1], "can3")
+        self.assertEqual(gb[gb.index("--port") + 1], "9105")
+        eff_argv = specs["effector"].argv
+        self.assertEqual(eff_argv[eff_argv.index("--effector-remote") + 1], "127.0.0.1:9103")
+        self.assertEqual(eff_argv[eff_argv.index("--effector-right-remote") + 1], "127.0.0.1:9105")
+        t_argv = specs["teleop"].argv
+        self.assertEqual(t_argv[t_argv.index("--gripper-remote") + 1], "127.0.0.1:9103")
+        self.assertEqual(t_argv[t_argv.index("--gripper-right-remote") + 1], "127.0.0.1:9105")
+        agg = specs["status_aggregator"].argv
+        grip_vals = [agg[i + 1] for i, tok in enumerate(agg) if tok == "--gripper"]
+        self.assertEqual(
+            grip_vals,
+            ["armA=can2@127.0.0.1:9103", "armB=can3@127.0.0.1:9105"],
+        )
+
+        # Remote armA drops ONLY gripper_server_armA while still rewriting local gripper_server_armB.
+        _, mixed = manifest.prepare(
+            {},
+            effectors={
+                "armA": {"kind": "gripper", "device": "can2", "endpoint": "10.0.0.9:9103"},
+                "armB": {"kind": "gripper", "device": "can4", "endpoint": "127.0.0.1:9205"},
+            },
+        )
+        manifest.commit(mixed)
+        mixed_specs = manifest.apply_to_processes(dual_cfg)
+        self.assertNotIn("gripper_server_armA", mixed_specs)
+        self.assertIn("gripper_server_armB", mixed_specs)
+        gb_mixed = mixed_specs["gripper_server_armB"].argv
+        self.assertEqual(gb_mixed[gb_mixed.index("--can") + 1], "can4")
+        self.assertEqual(gb_mixed[gb_mixed.index("--port") + 1], "9205")
+
 
 if __name__ == "__main__":
     unittest.main()

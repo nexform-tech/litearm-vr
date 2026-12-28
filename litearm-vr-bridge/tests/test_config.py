@@ -987,6 +987,145 @@ class DualArmConfigTest(unittest.TestCase):
         self.assertNotIn("follow_server_armA", unmanaged.processes)
         self.assertNotIn("follow_server_armB", unmanaged.processes)
 
+    def test_dual_arm_gripper_supervision_routing_asymmetric_and_reconfigure(self) -> None:
+        from litearm_vr_bridge.config import KIND_GRIPPER, reconfigure_effector
+
+        (self.root / "submodules/litearm-vr-follow/run_gripper_server.sh").write_text(
+            "#!/usr/bin/env bash\n", encoding="utf-8"
+        )
+
+        # Dual mode + gripper supervises both gripper_server_armA (9003/can0) and gripper_server_armB (9005/can1).
+        cfg = Config.from_env(self.env(TELEOP_DUAL="1", TELEOP_GRIPPER="1"))
+        self.assertEqual(
+            cfg.gripper_process_names(),
+            ("gripper_server_armA", "gripper_server_armB"),
+        )
+        self.assertNotIn("gripper_server", cfg.processes)
+        self.assertIn("gripper_server_armA", cfg.processes)
+        self.assertIn("gripper_server_armB", cfg.processes)
+
+        ga = cfg.processes["gripper_server_armA"]
+        gb = cfg.processes["gripper_server_armB"]
+        self.assertEqual(ga.kind, KIND_GRIPPER)
+        self.assertEqual(gb.kind, KIND_GRIPPER)
+        self.assertEqual(option_value(ga.argv, "--can"), "can0")
+        self.assertEqual(option_value(ga.argv, "--port"), "9003")
+        self.assertEqual(option_value(gb.argv, "--can"), "can1")
+        self.assertEqual(option_value(gb.argv, "--port"), "9005")
+
+        teleop_argv = cfg.processes["teleop"].argv
+        self.assertEqual(option_value(teleop_argv, "--gripper-remote"), "127.0.0.1:9003")
+        self.assertEqual(option_value(teleop_argv, "--gripper-right-remote"), "127.0.0.1:9005")
+
+        eff_argv = cfg.processes["effector"].argv
+        self.assertEqual(option_value(eff_argv, "--effector-remote"), "127.0.0.1:9003")
+        self.assertEqual(option_value(eff_argv, "--effector-right-remote"), "127.0.0.1:9005")
+
+        agg = cfg.processes["status_aggregator"].argv
+        grip_vals = [agg[i + 1] for i, tok in enumerate(agg) if tok == "--gripper"]
+        self.assertEqual(
+            grip_vals,
+            ["armA=can0@127.0.0.1:9003", "armB=can1@127.0.0.1:9005"],
+        )
+
+        # Per-side custom CAN/port/ID/mount/calib and LITEGRIP_RIGHT_CALIB.
+        custom_right = Config.from_env(
+            self.env(
+                TELEOP_DUAL="1",
+                TELEOP_GRIPPER="1",
+                GRIPPER_CAN="can2",
+                GRIPPER_RIGHT_CAN="can3",
+                TELEOP_GRIPPER_REMOTE="127.0.0.1:9103",
+                TELEOP_GRIPPER_RIGHT_REMOTE="127.0.0.1:9105",
+                GRIPPER_RIGHT_CAN_ID="0x09",
+                GRIPPER_RIGHT_MOUNT="reverse",
+                GRIPPER_RIGHT_CALIB="/tmp/right.json",
+                LITEGRIP_RIGHT_CALIB="/tmp/env_right.json",
+            )
+        )
+        gb_custom = custom_right.processes["gripper_server_armB"]
+        self.assertEqual(option_value(gb_custom.argv, "--can"), "can3")
+        self.assertEqual(option_value(gb_custom.argv, "--port"), "9105")
+        self.assertEqual(option_value(gb_custom.argv, "--can-id"), "0x09")
+        self.assertEqual(option_value(gb_custom.argv, "--mount"), "reverse")
+        self.assertEqual(option_value(gb_custom.argv, "--calib"), "/tmp/right.json")
+        self.assertEqual(gb_custom.env["LITEGRIP_CALIB"], "/tmp/env_right.json")
+
+        # Port collision avoidance: if left takes 9005, right defaults to 9006.
+        shifted = Config.from_env(
+            self.env(
+                TELEOP_DUAL="1",
+                TELEOP_GRIPPER="1",
+                TELEOP_GRIPPER_REMOTE="127.0.0.1:9005",
+            )
+        )
+        self.assertEqual(
+            option_value(shifted.processes["gripper_server_armB"].argv, "--port"),
+            "9006",
+        )
+
+        # Asymmetric GRIPPER_RIGHT_CAN=none disables right gripper server and passes "none" to effector/teleop.
+        left_only = Config.from_env(
+            self.env(TELEOP_DUAL="1", TELEOP_GRIPPER="1", GRIPPER_RIGHT_CAN="none")
+        )
+        self.assertIn("gripper_server_armA", left_only.processes)
+        self.assertNotIn("gripper_server_armB", left_only.processes)
+        self.assertEqual(
+            option_value(left_only.processes["effector"].argv, "--effector-right-remote"),
+            "none",
+        )
+        agg_lo = left_only.processes["status_aggregator"].argv
+        self.assertEqual(
+            [agg_lo[i + 1] for i, tok in enumerate(agg_lo) if tok == "--gripper"],
+            ["armA=can0@127.0.0.1:9003"],
+        )
+
+        # Remote right endpoint is unmanaged locally while left stays managed.
+        remote_right = Config.from_env(
+            self.env(
+                TELEOP_DUAL="1",
+                TELEOP_GRIPPER="1",
+                TELEOP_GRIPPER_RIGHT_REMOTE="192.168.31.9:9005",
+            )
+        )
+        self.assertIn("gripper_server_armA", remote_right.processes)
+        self.assertNotIn("gripper_server_armB", remote_right.processes)
+        self.assertEqual(
+            option_value(remote_right.processes["effector"].argv, "--effector-right-remote"),
+            "192.168.31.9:9005",
+        )
+
+        # Blank GRIPPER_SERVER_CMD disables both managed gripper servers.
+        opt_out = Config.from_env(
+            self.env(TELEOP_DUAL="1", TELEOP_GRIPPER="1", GRIPPER_SERVER_CMD="")
+        )
+        self.assertNotIn("gripper_server_armA", opt_out.processes)
+        self.assertNotIn("gripper_server_armB", opt_out.processes)
+
+        # Runtime reconfigure_effector in dual mode adds/removes both gripper servers.
+        bare_dual = Config.from_env(self.env(TELEOP_DUAL="1", EFFECTOR_KIND="none"))
+        self.assertNotIn("gripper_server_armA", bare_dual.processes)
+        self.assertNotIn("gripper_server_armB", bare_dual.processes)
+        to_dual_grip = reconfigure_effector(
+            bare_dual,
+            kind="gripper",
+            remote="127.0.0.1:9013",
+            right_remote="127.0.0.1:9015",
+        )
+        self.assertIn("gripper_server_armA", to_dual_grip.processes)
+        self.assertIn("gripper_server_armB", to_dual_grip.processes)
+        self.assertEqual(
+            option_value(to_dual_grip.processes["gripper_server_armA"].argv, "--port"),
+            "9013",
+        )
+        self.assertEqual(
+            option_value(to_dual_grip.processes["gripper_server_armB"].argv, "--port"),
+            "9015",
+        )
+        back_none = reconfigure_effector(to_dual_grip, kind="none")
+        self.assertNotIn("gripper_server_armA", back_none.processes)
+        self.assertNotIn("gripper_server_armB", back_none.processes)
+
 
 if __name__ == "__main__":
     unittest.main()

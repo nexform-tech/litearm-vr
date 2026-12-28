@@ -160,6 +160,9 @@ def _resolved_arms(cfg: Any) -> tuple[Any, ...]:
             process_name="follow_server",
             gripper_can=getattr(cfg, "gripper_can", ""),
             gripper_endpoint=getattr(cfg, "gripper_endpoint", ""),
+            gripper_process_name=getattr(
+                bridge_config, "GRIPPER_SERVER_PROCESS", "gripper_server"
+            ),
         ),
     )
 
@@ -206,16 +209,22 @@ class Manifest:
         eff_kind = getattr(cfg, "effector_kind", "none") or "none"
         eff_endpoint = getattr(cfg, "effector_remote", "") or getattr(cfg, "gripper_endpoint", "")
         if cfg.gripper_can or eff_kind != "none":
-            effectors[arm_id] = EffectorRecord(
-                slot=arm_id,
-                kind=(eff_kind if eff_kind != "none" else "gripper"),
-                device=cfg.gripper_can,
-                endpoint=(eff_endpoint if eff_kind != "none" else cfg.gripper_endpoint),
-                source="config",
-                confirmed_at=None,
+            left_disabled = (
+                eff_kind == "gripper"
+                and not cfg.gripper_can
+                and (not eff_endpoint or eff_endpoint.lower() == "none")
             )
+            if not left_disabled:
+                effectors[arm_id] = EffectorRecord(
+                    slot=arm_id,
+                    kind=(eff_kind if eff_kind != "none" else "gripper"),
+                    device=cfg.gripper_can,
+                    endpoint=(eff_endpoint if eff_kind != "none" else cfg.gripper_endpoint),
+                    source="config",
+                    confirmed_at=None,
+                )
         for arm in arms:
-            if arm.arm_id != arm_id and arm.gripper_can:
+            if arm.arm_id != arm_id and (arm.gripper_can or arm.gripper_endpoint):
                 effectors[arm.arm_id] = EffectorRecord(
                     slot=arm.arm_id,
                     kind="gripper",
@@ -416,6 +425,16 @@ class Manifest:
                 f"同一个 CAN 口被指给了两个末端执行器（{grip_clash}）："
                 "一个口只能开一个末端设备 —— 选错会静默地让两个设备对调"
             )
+        ep_clash = _first_duplicate(
+            _norm_endpoint_key(eff.endpoint)
+            for eff in effective_effs.values()
+            if eff.kind == "gripper" and eff.endpoint and eff.endpoint.lower() != "none"
+        )
+        if ep_clash is not None:
+            raise ManifestError(
+                f"同一个夹爪服务地址被指给了两条臂（{ep_clash}）："
+                "双臂夹爪必须使用不同的 host:port"
+            )
 
         changed_arms = {
             arm_id for arm_id, record in self._records.items()
@@ -556,37 +575,93 @@ class Manifest:
         if (
             eff_spec is not None
             and eff_spec.kind == getattr(bridge_config, "KIND_EFFECTOR", "effector")
-            and eff is not None
-            and eff.endpoint
-            and eff.kind in ("gripper", "hand")
         ):
-            specs["effector"] = replace(
-                eff_spec, argv=_replace_option(eff_spec.argv, "--effector-remote", eff.endpoint)
-            )
+            eff_argv = eff_spec.argv
+            if eff is not None and eff.endpoint and eff.kind in ("gripper", "hand"):
+                eff_argv = _replace_option(eff_argv, "--effector-remote", eff.endpoint)
+            if len(arms) > 1:
+                for arm in arms:
+                    if arm.arm_id == arm_id:
+                        continue
+                    r_eff = self._effectors.get(arm.arm_id)
+                    if r_eff is not None and r_eff.endpoint and r_eff.kind == "gripper":
+                        eff_argv = _replace_option(
+                            eff_argv, "--effector-right-remote", r_eff.endpoint
+                        )
+                        break
+            if eff_argv != eff_spec.argv:
+                specs["effector"] = replace(eff_spec, argv=eff_argv)
 
-        gripper_srv = specs.get("gripper_server")
+        teleop_spec = specs.get("teleop")
         if (
-            gripper_srv is not None
-            and gripper_srv.kind == getattr(bridge_config, "KIND_GRIPPER", "gripper-server")
-            and eff is not None
-            and eff.kind == "gripper"
+            teleop_spec is not None
+            and teleop_spec.kind == getattr(bridge_config, "KIND_TELEOP", "teleop")
         ):
+            t_argv = teleop_spec.argv
+            if (
+                eff is not None
+                and eff.endpoint
+                and eff.kind == "gripper"
+                and bridge_config.option_value(t_argv, "--gripper-remote") is not None
+            ):
+                t_argv = _replace_option(t_argv, "--gripper-remote", eff.endpoint)
+            if len(arms) > 1:
+                for arm in arms:
+                    if arm.arm_id == arm_id:
+                        continue
+                    r_eff = self._effectors.get(arm.arm_id)
+                    if (
+                        r_eff is not None
+                        and r_eff.endpoint
+                        and r_eff.kind == "gripper"
+                        and bridge_config.option_value(t_argv, "--gripper-right-remote") is not None
+                    ):
+                        t_argv = _replace_option(
+                            t_argv, "--gripper-right-remote", r_eff.endpoint
+                        )
+                        break
+            if t_argv != teleop_spec.argv:
+                specs["teleop"] = replace(teleop_spec, argv=t_argv)
+
+        for arm in arms:
+            arm_eff = self._effectors.get(arm.arm_id)
+            if arm_eff is None or arm_eff.kind != "gripper":
+                continue
+            proc_key = getattr(arm, "gripper_process_name", "") or (
+                f"{getattr(bridge_config, 'GRIPPER_SERVER_PROCESS', 'gripper_server')}_{arm.arm_id}"
+                if len(arms) > 1
+                else getattr(bridge_config, "GRIPPER_SERVER_PROCESS", "gripper_server")
+            )
+            gripper_srv = specs.get(proc_key)
+            if gripper_srv is None and len(arms) == 1:
+                proc_key = getattr(bridge_config, "GRIPPER_SERVER_PROCESS", "gripper_server")
+                gripper_srv = specs.get(proc_key)
+            if (
+                gripper_srv is None
+                or gripper_srv.kind != getattr(bridge_config, "KIND_GRIPPER", "gripper-server")
+            ):
+                continue
             argv = gripper_srv.argv
-            if eff.endpoint:
+            if arm_eff.endpoint:
+                default_port = (
+                    getattr(bridge_config, "DEFAULT_GRIPPER_RIGHT_PORT", 9005)
+                    if (len(arms) > 1 and arm.side == "right")
+                    else getattr(bridge_config, "DEFAULT_GRIPPER_PORT", 9003)
+                )
                 try:
                     ep_host, ep_port = bridge_config.parse_endpoint(
-                        eff.endpoint, getattr(bridge_config, "DEFAULT_GRIPPER_PORT", 9003)
+                        arm_eff.endpoint, default_port
                     )
                 except ValueError:
                     pass
                 else:
                     if not bridge_config.is_local_host(ep_host):
-                        specs.pop("gripper_server", None)
-                        return specs
+                        specs.pop(proc_key, None)
+                        continue
                     argv = _replace_option(argv, "--port", str(ep_port))
-            if eff.device:
-                argv = _replace_option(argv, "--can", eff.device)
-            specs["gripper_server"] = replace(gripper_srv, argv=argv)
+            if arm_eff.device:
+                argv = _replace_option(argv, "--can", arm_eff.device)
+            specs[proc_key] = replace(gripper_srv, argv=argv)
         return specs
 
     @staticmethod
@@ -660,6 +735,19 @@ def _first_duplicate(values: Any) -> str | None:
             return value
         seen.add(value)
     return None
+
+
+def _norm_endpoint_key(endpoint: str) -> str:
+    try:
+        host, port = bridge_config.parse_endpoint(
+            endpoint, getattr(bridge_config, "DEFAULT_GRIPPER_PORT", 9003)
+        )
+    except ValueError:
+        return endpoint.strip().lower()
+    norm_host = (host or "").strip().lower()
+    if norm_host in ("", "localhost", "0.0.0.0", "::", "[::]", "*"):
+        norm_host = "127.0.0.1"
+    return f"{norm_host}:{port}"
 
 
 def _replace_option(argv: tuple[str, ...], flag: str, value: str) -> tuple[str, ...]:

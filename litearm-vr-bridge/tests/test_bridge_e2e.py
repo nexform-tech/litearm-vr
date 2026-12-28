@@ -2077,6 +2077,162 @@ class DualArmBridgeE2ETest(unittest.IsolatedAsyncioTestCase):
             await follow_b.stop()
             tmp.cleanup()
 
+    async def test_dual_arm_managed_gripper_servers_lifecycle_snapshot_and_arms_set(self) -> None:
+        follow_a = FakeFollowServer()
+        follow_b = FakeFollowServer()
+        await follow_a.start()
+        await follow_b.start()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest_path = root / "arms.json"
+            grip_port_a = free_port()
+            grip_port_b = free_port()
+            script = root / "fake_dual_gripper.py"
+            script.write_text(FAKE_GRIPPER_SERVER, encoding="utf-8")
+            state_a = root / "grip_a.json"
+            state_b = root / "grip_b.json"
+
+            # Include --can and --port so manifest.apply_to_processes can rewrite --can while fake script still parses positional args.
+            wrapper_script = root / "fake_dual_gripper_cli.py"
+            wrapper_script.write_text(
+                "import sys\n"
+                "pos = []\n"
+                "i = 1\n"
+                "while i < len(sys.argv):\n"
+                "    tok = sys.argv[i]\n"
+                "    if tok in ('--can', '--host', '--port'):\n"
+                "        i += 2\n"
+                "        continue\n"
+                "    pos.append(tok)\n"
+                "    i += 1\n"
+                "sys.argv = [sys.argv[0], *pos]\n"
+                f"exec(open({str(script)!r}, encoding='utf-8').read())\n",
+                encoding="utf-8",
+            )
+            spec_a = ProcessSpec(
+                name="gripper_server_armA",
+                argv=(
+                    sys.executable, str(wrapper_script),
+                    str(grip_port_a), str(state_a), "0", "1",
+                    "--host", "127.0.0.1", "--port", str(grip_port_a), "--can", "can0",
+                ),
+                kind="gripper-server",
+            )
+            spec_b = ProcessSpec(
+                name="gripper_server_armB",
+                argv=(
+                    sys.executable, str(wrapper_script),
+                    str(grip_port_b), str(state_b), "0", "1",
+                    "--host", "127.0.0.1", "--port", str(grip_port_b), "--can", "can1",
+                ),
+                kind="gripper-server",
+            )
+            cfg = Config(
+                bridge_host="127.0.0.1",
+                bridge_port=free_port(),
+                zenoh_arm_id="armA",
+                zenoh_right_arm_id="armB",
+                zenoh_listen_endpoints=(zenoh_endpoint(free_port()),),
+                teleop_mount="dual_side",
+                arm_side="",
+                follow_host="127.0.0.1",
+                follow_port=follow_a.port,
+                follow_right_host="127.0.0.1",
+                follow_right_port=follow_b.port,
+                effector_kind="gripper",
+                effector_explicit=True,
+                effector_remote=f"127.0.0.1:{grip_port_a}",
+                effector_right_remote=f"127.0.0.1:{grip_port_b}",
+                gripper_can="can0",
+                gripper_right_can="can1",
+                gripper_endpoint=f"127.0.0.1:{grip_port_a}",
+                gripper_right_endpoint=f"127.0.0.1:{grip_port_b}",
+                processes={
+                    "gripper_server_armA": spec_a,
+                    "gripper_server_armB": spec_b,
+                },
+                process_log_dir=root / "logs",
+                manifest_path=manifest_path,
+            )
+            bridge = Bridge(cfg)
+            bridge._gripper_ready_timeout_s = 3.0
+            bridge._gripper_settle_s = 0.2
+            bridge._gripper_enable_timeout_s = 1.0
+            await bridge.start()
+            try:
+                # teleop.start launches & enables BOTH left and right gripper servers concurrently.
+                rep = await bridge.handle_action({"action": "teleop.start"})
+                self.assertTrue(rep["ok"], rep)
+
+                snap_a = bridge.snapshot("armA")
+                snap_b = bridge.snapshot("armB")
+                self.assertEqual(snap_a["processes"]["gripper_server_armA"], "running")
+                self.assertEqual(snap_a["processes"]["gripper_server_armB"], "running")
+                self.assertEqual(snap_a["arm"]["gripper"], "can0")
+                self.assertEqual(snap_b["arm"]["gripper"], "can1")
+                self.assertEqual(snap_a["effector"]["remote"], f"127.0.0.1:{grip_port_a}")
+                self.assertEqual(snap_b["effector"]["remote"], f"127.0.0.1:{grip_port_b}")
+                self.assertTrue(snap_a["effector"]["gripper_managed"])
+                self.assertTrue(snap_b["effector"]["gripper_managed"])
+                self.assertIsNone(snap_a["processes_detail"]["gripper_server_armA"]["last_error"])
+                self.assertIsNone(snap_b["processes_detail"]["gripper_server_armB"]["last_error"])
+
+                st_a = json.loads(state_a.read_text(encoding="utf-8"))
+                st_b = json.loads(state_b.read_text(encoding="utf-8"))
+                self.assertTrue(st_a["enabled"])
+                self.assertTrue(st_b["enabled"])
+                self.assertEqual(st_a["opens"], 1)
+                self.assertEqual(st_b["opens"], 1)
+
+                # Stopping only armA's gripper still keeps arms.set Busy due to gripper_server_armB.
+                stop_a = await bridge.handle_action(
+                    {"action": "process.stop", "name": "gripper_server_armA"}
+                )
+                self.assertTrue(stop_a["ok"], stop_a)
+                busy_rep = await bridge.handle_action(
+                    {"action": "arms.set", "grippers": {"armA": "can2", "armB": "can3"}}
+                )
+                self.assertFalse(busy_rep["ok"])
+                self.assertEqual(busy_rep["code"], "Busy")
+                self.assertIn("gripper_server_armB", busy_rep["error"]["message"])
+
+                # Legacy "gripper_server" alias stops remaining dual gripper server(s).
+                stop_all = await bridge.handle_action(
+                    {"action": "process.stop", "name": "gripper_server"}
+                )
+                self.assertTrue(stop_all["ok"], stop_all)
+                self.assertEqual(
+                    bridge.snapshot("armB")["processes"]["gripper_server_armB"], "stopped"
+                )
+
+                # arms.set now succeeds and rewrites --can on both gripper_server_armA and gripper_server_armB.
+                set_rep = await bridge.handle_action(
+                    {"action": "arms.set", "grippers": {"armA": "can2", "armB": "can3"}}
+                )
+                self.assertTrue(set_rep["ok"], set_rep)
+                self.assertEqual(bridge.manifest.effector("armA").device, "can2")
+                self.assertEqual(bridge.manifest.effector("armB").device, "can3")
+                argv_a = bridge.cfg.processes["gripper_server_armA"].argv
+                argv_b = bridge.cfg.processes["gripper_server_armB"].argv
+                self.assertEqual(argv_a[argv_a.index("--can") + 1], "can2")
+                self.assertEqual(argv_b[argv_b.index("--can") + 1], "can3")
+
+                # Legacy "gripper_server" alias starts both back up.
+                start_all = await bridge.handle_action(
+                    {"action": "process.start", "name": "gripper_server"}
+                )
+                self.assertTrue(start_all["ok"], start_all)
+                self.assertEqual(
+                    bridge.snapshot("armA")["processes"]["gripper_server_armA"], "running"
+                )
+                self.assertEqual(
+                    bridge.snapshot("armB")["processes"]["gripper_server_armB"], "running"
+                )
+            finally:
+                await bridge.close()
+                await follow_a.stop()
+                await follow_b.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
