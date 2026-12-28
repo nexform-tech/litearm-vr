@@ -330,6 +330,8 @@ effector:
   driver: ~
   # 可选端点覆盖：host:port（或 command 驱动命令模板）
   remote: ~
+  # 双臂右臂可选端点覆盖（dual 模式下生效）
+  right_remote: ~
   # 自定义末端标定 TCP 偏置 [x, y, z]（米，法兰局部系）
   tcp_offset: ~
   # 可选多设备预设映射（name -> {driver, remote, tcp_offset}）
@@ -342,7 +344,8 @@ effector:
   hand_tcp_offset: ~
   # 兼容开关：true 等价于 kind: gripper（不可与 hand 同时开启）
   gripper: false
-  gripper_remote: 127.0.0.1:9003 # 夹爪服务 gripper_server.py 地址 host:port
+  gripper_remote: 127.0.0.1:9003 # 夹爪服务 gripper_server.py 地址 host:port（单臂或双臂左臂）
+  gripper_right_remote: 127.0.0.1:9005 # 双臂右臂夹爪服务 gripper_server.py 地址 host:port（dual 模式下生效）
   # 夹爪标定 TCP 偏置 [x, y, z]（米，法兰局部系）：~ = 未标定，自动回退 tuning.tcp_offset 并告警。
   # CAD 参考：夹爪闭合爪心沿法兰 +Z 约 ~0.1627 m，须以实机旋转标定为准，勿直接硬编码。
   gripper_tcp_offset: ~

@@ -47,12 +47,16 @@ p.add_argument("--config")
 p.add_argument("--metavr-py")
 p.add_argument("--host")
 p.add_argument("--port", type=int)
-for flag in ("--dual", "--upright", "--side", "--real", "--hand", "--gripper", "--spawn-effector"):
+for flag in ("--dual", "--upright", "--side", "--real"):
     p.add_argument(flag, action=argparse.BooleanOptionalAction)
+p.add_argument("--hand", action=argparse.BooleanOptionalAction)
+p.add_argument("--gripper", action=argparse.BooleanOptionalAction)
+p.add_argument("--spawn-effector", action=argparse.BooleanOptionalAction)
 p.add_argument("--effector")
 p.add_argument("--no-effector", action="store_true")
 p.add_argument("--effector-driver")
 p.add_argument("--effector-remote")
+p.add_argument("--effector-right-remote")
 p.add_argument("--viewer", choices=["gui", "rviz"])
 p.add_argument("--probe")
 p.add_argument("--ik", choices=["pin", "pybullet", "exact"])
@@ -62,6 +66,7 @@ p.add_argument("--real-left")
 p.add_argument("--real-right")
 p.add_argument("--hand-remote")
 p.add_argument("--gripper-remote")
+p.add_argument("--gripper-right-remote")
 p.parse_args()
 """
 
@@ -77,6 +82,7 @@ for flag in ("--dual", "--upright", "--side"):
 p.add_argument("--effector")
 p.add_argument("--effector-driver")
 p.add_argument("--effector-remote")
+p.add_argument("--effector-right-remote")
 p.parse_args()
 """
 
@@ -705,6 +711,72 @@ class PreflightTest(unittest.TestCase):
         miss_hw = find(miss_checks, "hardware")
         self.assertEqual(miss_hw.status, FAIL)
         self.assertIn("follow_server_armB", miss_hw.detail)
+
+    def test_dual_mount_managed_gripper_servers_and_conflicts(self) -> None:
+        right_serial = self.root / "ttyACM1"
+        right_serial.write_text("", encoding="utf-8")
+        (self.root / FOLLOW_DIR / "run_gripper_server.sh").write_text(
+            "#!/usr/bin/env bash\n", encoding="utf-8"
+        )
+        (self.root / FOLLOW_DIR / "gripper_server.py").write_text(
+            "import argparse\n"
+            "p = argparse.ArgumentParser()\n"
+            'p.add_argument("--can")\n'
+            'p.add_argument("--host")\n'
+            'p.add_argument("--port", type=int)\n'
+            "p.parse_args()\n",
+            encoding="utf-8",
+        )
+
+        # Dual-arm managed gripper servers both pass process + flag contracts.
+        self.probes = probes(connect_ok=lambda host, port: False)
+        checks = self.run_checks(
+            TELEOP_DUAL="1",
+            FOLLOW_SERVER_RIGHT_SERIAL=str(right_serial),
+            EFFECTOR_KIND="gripper",
+        )
+        self.assertEqual(find(checks, "process:gripper_server_armA").status, OK)
+        self.assertEqual(find(checks, "process:gripper_server_armB").status, OK)
+        self.assertEqual(find(checks, "flags:gripper_server_armA").status, OK)
+        self.assertEqual(find(checks, "flags:gripper_server_armB").status, OK)
+        self.assertEqual(find(checks, "flags:teleop").status, OK)
+        self.assertEqual(find(checks, "flags:effector").status, OK)
+        eff = find(checks, "effector")
+        self.assertEqual(eff.status, INFO)
+        self.assertIn("gripper_server_armA", eff.detail)
+        self.assertIn("gripper_server_armB", eff.detail)
+        self.assertFalse(has_failures(checks))
+
+        # When both endpoints are listening, effector check reports OK.
+        self.probes = probes(connect_ok=lambda host, port: True)
+        ok_checks = self.run_checks(
+            TELEOP_DUAL="1",
+            FOLLOW_SERVER_RIGHT_SERIAL=str(right_serial),
+            EFFECTOR_KIND="gripper",
+        )
+        self.assertEqual(find(ok_checks, "effector").status, OK)
+
+        # Duplicate CAN across arms fails effector check.
+        dup_can = self.run_checks(
+            TELEOP_DUAL="1",
+            FOLLOW_SERVER_RIGHT_SERIAL=str(right_serial),
+            EFFECTOR_KIND="gripper",
+            GRIPPER_CAN="can0",
+            GRIPPER_RIGHT_CAN="can0",
+        )
+        self.assertEqual(find(dup_can, "effector").status, FAIL)
+        self.assertIn("can0", find(dup_can, "effector").detail)
+
+        # Duplicate TCP endpoint across arms fails effector check.
+        dup_ep = self.run_checks(
+            TELEOP_DUAL="1",
+            FOLLOW_SERVER_RIGHT_SERIAL=str(right_serial),
+            EFFECTOR_KIND="gripper",
+            TELEOP_GRIPPER_REMOTE="127.0.0.1:9003",
+            TELEOP_GRIPPER_RIGHT_REMOTE="127.0.0.1:9003",
+        )
+        self.assertEqual(find(dup_ep, "effector").status, FAIL)
+        self.assertIn("9003", find(dup_ep, "effector").detail)
 
 
 if __name__ == "__main__":

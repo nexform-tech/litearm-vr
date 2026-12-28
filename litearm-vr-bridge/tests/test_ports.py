@@ -131,6 +131,8 @@ class DescribeTest(unittest.TestCase):
         self.assertEqual(by_path["can0"]["used_by"], "armA.gripper")
 
     def test_describe_reports_both_dual_arms(self) -> None:
+        from litearm_vr_bridge.manifest import EffectorRecord
+
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -141,6 +143,9 @@ class DescribeTest(unittest.TestCase):
         dev_b.write_text("", encoding="utf-8")
         net = root / "net"
         net.mkdir()
+        for can in ("can0", "can1"):
+            (net / can).mkdir()
+            (net / can / "type").write_text("280\n", encoding="utf-8")
         proc = root / "proc"
         for pid, comm, target in ((77, "follow_a", dev_a), (88, "follow_b", dev_b)):
             fd = proc / str(pid) / "fd"
@@ -154,12 +159,18 @@ class DescribeTest(unittest.TestCase):
             follow_mode="stm32",
             follow_serial=str(dev_a),
             follow_right_serial=str(dev_b),
+            gripper_can="can0",
+            gripper_right_can="can1",
         )
         manifest = Manifest(
             None,
             {
                 "armA": ArmRecord("armA", "left", str(dev_a), "record"),
                 "armB": ArmRecord("armB", "right", str(dev_b), "record"),
+            },
+            effectors={
+                "armA": EffectorRecord("armA", "gripper", "can0", "127.0.0.1:9003", "record"),
+                "armB": EffectorRecord("armB", "gripper", "can1", "127.0.0.1:9005", "record"),
             },
         )
 
@@ -168,6 +179,8 @@ class DescribeTest(unittest.TestCase):
                 return {
                     "follow_server_armA": {"pid": 77},
                     "follow_server_armB": {"pid": 88},
+                    "gripper_server_armA": {"pid": 101},
+                    "gripper_server_armB": {"pid": 102},
                 }
 
         result = ports.describe(
@@ -179,6 +192,8 @@ class DescribeTest(unittest.TestCase):
         self.assertEqual(by_path[str(dev_a)]["owner"], "follow_server_armA")
         self.assertEqual(by_path[str(dev_b)]["used_by"], "armB")
         self.assertEqual(by_path[str(dev_b)]["owner"], "follow_server_armB")
+        self.assertEqual(by_path["can0"]["used_by"], "armA.gripper")
+        self.assertEqual(by_path["can1"]["used_by"], "armB.gripper")
 
 
 if __name__ == "__main__":

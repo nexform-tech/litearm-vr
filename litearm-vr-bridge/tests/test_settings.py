@@ -386,15 +386,39 @@ class ConfigOverridesTest(unittest.TestCase):
         self.assertEqual(entries["bridge.zenoh_right_arm_id"]["value"], "armB")
         self.assertFalse(entries["bridge.zenoh_right_arm_id"]["writable"])
 
+        for path in (
+            "effector.gripper_can",
+            "effector.gripper_right_can",
+            "effector.gripper_remote",
+            "effector.gripper_right_remote",
+        ):
+            self.assertIn(path, entries)
+            self.assertEqual(entries[path]["kind"], "text")
+            self.assertEqual(entries[path]["apply"], "restart")
+            self.assertTrue(entries[path]["writable"])
+
         env = settings.apply_overrides_to_env(
-            {},
+            {
+                "EFFECTOR_REMOTE": "127.0.0.1:9003",
+                "EFFECTOR_RIGHT_REMOTE": "127.0.0.1:9005",
+            },
             {
                 "follow.right_serial": "/dev/ttyUSB1",
                 "follow.right_can": "can2",
+                "effector.gripper_can": "can2",
+                "effector.gripper_right_can": "can3",
+                "effector.gripper_remote": "127.0.0.1:9103",
+                "effector.gripper_right_remote": "127.0.0.1:9105",
             },
         )
         self.assertEqual(env["FOLLOW_SERVER_RIGHT_SERIAL"], "/dev/ttyUSB1")
         self.assertEqual(env["FOLLOW_SERVER_RIGHT_CAN"], "can2")
+        self.assertEqual(env["GRIPPER_CAN"], "can2")
+        self.assertEqual(env["GRIPPER_RIGHT_CAN"], "can3")
+        self.assertEqual(env["TELEOP_GRIPPER_REMOTE"], "127.0.0.1:9103")
+        self.assertEqual(env["TELEOP_GRIPPER_RIGHT_REMOTE"], "127.0.0.1:9105")
+        self.assertNotIn("EFFECTOR_REMOTE", env)
+        self.assertNotIn("EFFECTOR_RIGHT_REMOTE", env)
 
 
 if __name__ == "__main__":

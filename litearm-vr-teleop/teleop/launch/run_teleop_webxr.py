@@ -342,10 +342,12 @@ OPTION_PATHS = {
     "effector": ("effector.kind", None),
     "effector_driver": ("effector.driver", None),
     "effector_remote": ("effector.remote", None),
+    "effector_right_remote": ("effector.right_remote", None),
     "hand": ("effector.hand", False),
     "hand_remote": ("effector.hand_remote", None),
     "gripper": ("effector.gripper", False),
     "gripper_remote": ("effector.gripper_remote", None),
+    "gripper_right_remote": ("effector.gripper_right_remote", None),
 }
 
 
@@ -441,7 +443,9 @@ def parse_args(argv=None):
     end.add_argument("--effector-driver", metavar="DRIVER",
                      help="末端驱动名或插件：gripper | hand | command | module_or_path.py:ClassName")
     end.add_argument("--effector-remote", metavar="TARGET",
-                     help="末端远端服务 host:port 或 command 驱动命令模板")
+                     help="末端远端服务 host:port 或 command 驱动命令模板（单臂或双臂左臂）")
+    end.add_argument("--effector-right-remote", metavar="TARGET",
+                     help="双臂右臂末端远端服务 host:port（dual 模式下生效；传 none 表示右臂无末端）")
     end.add_argument("--spawn-effector", action=argparse.BooleanOptionalAction,
                      help="独立运行模式下同时拉起 scripts/effector_node.py（默认开启；桥托管时传 --no-spawn-effector）")
     end.add_argument("--hand", action=argparse.BooleanOptionalAction,
@@ -451,7 +455,9 @@ def parse_args(argv=None):
     end.add_argument("--gripper", action=argparse.BooleanOptionalAction,
                      help="夹爪（自动选择 effector.gripper_tcp_offset，并经独立节点连 gripper_server）")
     end.add_argument("--gripper-remote", metavar="HOST:PORT",
-                     help="夹爪服务 gripper_server.py 地址")
+                     help="夹爪服务 gripper_server.py 地址（单臂或双臂左臂）")
+    end.add_argument("--gripper-right-remote", metavar="HOST:PORT",
+                     help="双臂右臂夹爪服务 gripper_server.py 地址（dual 模式下生效；传 none 表示右臂无夹爪）")
     args = ap.parse_args(argv)
 
     # Record explicit CLI flags before resolve_options fills defaults from yaml.
@@ -459,16 +465,20 @@ def parse_args(argv=None):
     args._explicit_effector = args.effector is not None
     args._explicit_effector_driver = args.effector_driver is not None
     args._explicit_effector_remote = args.effector_remote is not None
+    args._explicit_effector_right_remote = args.effector_right_remote is not None
     args._explicit_gripper = args.gripper is not None
     args._explicit_gripper_remote = args.gripper_remote is not None
+    args._explicit_gripper_right_remote = args.gripper_right_remote is not None
     args._explicit_hand = args.hand is not None
     args._explicit_hand_remote = args.hand_remote is not None
     cli_tcp_offset = args.tcp_offset
     cli_effector = args.effector
     cli_effector_driver = args.effector_driver
     cli_effector_remote = args.effector_remote
+    cli_effector_right_remote = args.effector_right_remote
     cli_gripper = args.gripper
     cli_gripper_remote = args.gripper_remote
+    cli_gripper_right_remote = args.gripper_right_remote
     cli_hand = args.hand
     cli_hand_remote = args.hand_remote
 
@@ -483,10 +493,13 @@ def parse_args(argv=None):
             cli_hand=cli_hand,
             cli_driver=cli_effector_driver,
             cli_remote=cli_effector_remote,
+            cli_right_remote=cli_effector_right_remote,
             cli_gripper_remote=cli_gripper_remote,
+            cli_gripper_right_remote=cli_gripper_right_remote,
             cli_hand_remote=cli_hand_remote,
             cli_tcp_offset=cli_tcp_offset,
             default_tcp_offset=DEFAULT_TCP_OFFSET,
+            dual=bool(args.dual),
         )
     except EffectorConfigError as err:
         _log("[错误] %s" % err)
@@ -496,11 +509,14 @@ def parse_args(argv=None):
     args.effector = selection.kind
     args.effector_driver = selection.driver
     args.effector_remote = selection.remote
+    args.effector_right_remote = selection.right_remote
     args.gripper = (selection.kind == "gripper")
     args.hand = (selection.kind == "hand")
     args.tcp_offset = list(selection.tcp_offset)
     if selection.kind == "gripper" and selection.remote:
         args.gripper_remote = selection.remote
+    if selection.kind == "gripper" and selection.right_remote:
+        args.gripper_right_remote = selection.right_remote
     if selection.kind == "hand" and selection.remote:
         args.hand_remote = selection.remote
     return args, cfg
@@ -572,6 +588,8 @@ def build_effector_argv(args, selection=None):
         argv += ["--effector-driver", sel.driver]
     if sel.remote:
         argv += ["--effector-remote", sel.remote]
+    if sel.right_remote:
+        argv += ["--effector-right-remote", sel.right_remote]
     return argv
 
 
@@ -625,6 +643,9 @@ def build_server_argv(args, hand_ready=None, gripper_ready=None):
     sel = getattr(args, "effector_selection", None)
     eff_kind = sel.kind if sel is not None else (getattr(args, "effector", None) or "none")
     eff_remote = sel.remote if sel is not None else getattr(args, "effector_remote", None)
+    eff_right_remote = (
+        sel.right_remote if sel is not None else getattr(args, "effector_right_remote", None)
+    )
     eff_driver = sel.driver if sel is not None else getattr(args, "effector_driver", None)
     if hand_ready is not None or gripper_ready is not None:
         use_hand = bool(hand_ready)
@@ -642,6 +663,14 @@ def build_server_argv(args, hand_ready=None, gripper_ready=None):
         argv += ["--effector", "gripper", "--gripper"]
         if args.gripper_remote or eff_remote:
             argv += ["--gripper-remote", args.gripper_remote or eff_remote]
+        if (
+            args.dual
+            or getattr(args, "_explicit_gripper_right_remote", False)
+            or getattr(args, "_explicit_effector_right_remote", False)
+        ):
+            right_target = eff_right_remote or getattr(args, "gripper_right_remote", None)
+            if right_target:
+                argv += ["--gripper-right-remote", right_target]
         argv += ["--no-hand"]
     elif eff_kind not in ("", "none"):
         argv += ["--effector", eff_kind, "--no-hand", "--no-gripper"]
@@ -649,6 +678,8 @@ def build_server_argv(args, hand_ready=None, gripper_ready=None):
             argv += ["--effector-driver", eff_driver]
         if eff_remote:
             argv += ["--effector-remote", eff_remote]
+        if eff_right_remote:
+            argv += ["--effector-right-remote", eff_right_remote]
     else:
         argv += ["--no-effector", "--no-hand", "--no-gripper"]
     return argv

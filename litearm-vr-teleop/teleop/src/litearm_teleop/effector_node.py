@@ -39,6 +39,7 @@ from litearm_teleop.vr_source import (
 HAND_TO_SIDE = {"leftController": "left", "rightController": "right"}
 
 DEFAULT_GRIPPER_REMOTE = "127.0.0.1:9003"
+DEFAULT_GRIPPER_RIGHT_REMOTE = "127.0.0.1:9005"
 DEFAULT_HAND_REMOTE = "127.0.0.1:9004"
 
 TRIGGER_THRESHOLD = 0.5
@@ -61,6 +62,7 @@ class EffectorSelection:
     tcp_offset: tuple[float, float, float]
     offset_source: str
     fallback_warning: str | None = None
+    right_remote: str | None = None
 
 
 def _parse_addr(value: str | tuple[str, int]) -> tuple[str, int]:
@@ -110,10 +112,13 @@ def resolve_effector_selection(
     cli_hand: bool | None = None,
     cli_driver: str | None = None,
     cli_remote: str | None = None,
+    cli_right_remote: str | None = None,
     cli_gripper_remote: str | None = None,
+    cli_gripper_right_remote: str | None = None,
     cli_hand_remote: str | None = None,
     cli_tcp_offset: list[float] | tuple[float, ...] | None = None,
     default_tcp_offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    dual: bool | None = None,
 ) -> EffectorSelection:
     """Resolve mutually exclusive effector selection and startup `tcp_offset`.
 
@@ -133,6 +138,7 @@ def resolve_effector_selection(
     data = dict(cfg or {})
     eff_cfg = data.get("effector")
     eff_cfg = eff_cfg if isinstance(eff_cfg, dict) else {}
+    is_dual = bool(get(data, "robot.dual", False)) if dual is None else bool(dual)
 
     norm_cli_eff = _clean_opt_str(cli_effector)
     if norm_cli_eff is not None and norm_cli_eff.lower() == "none":
@@ -204,21 +210,42 @@ def resolve_effector_selection(
 
     cfg_driver = _clean_opt_str(eff_cfg.get("driver"))
     cfg_remote = _clean_opt_str(eff_cfg.get("remote"))
+    cfg_right_remote = _clean_opt_str(eff_cfg.get("right_remote"))
     prof_driver = _clean_opt_str(profile.get("driver"))
     prof_remote = _clean_opt_str(profile.get("remote"))
+    prof_right_remote = _clean_opt_str(profile.get("right_remote"))
 
     driver: str | None = None
     remote: str | None = None
+    right_remote: str | None = None
     if kind == "gripper":
         driver = _clean_opt_str(cli_driver) or prof_driver or cfg_driver or "gripper"
-        remote = (
+        raw_remote = (
             _clean_opt_str(cli_remote)
             or _clean_opt_str(cli_gripper_remote)
             or prof_remote
             or cfg_remote
             or _clean_opt_str(eff_cfg.get("gripper_remote"))
         )
-        if driver == "gripper" and not remote:
+        if raw_remote is not None:
+            remote = "none" if raw_remote.lower() == "none" else raw_remote
+        explicit_right = (
+            _clean_opt_str(cli_right_remote)
+            or _clean_opt_str(cli_gripper_right_remote)
+        )
+        if explicit_right is not None:
+            right_remote = "none" if explicit_right.lower() == "none" else explicit_right
+        elif is_dual:
+            cfg_right = (
+                prof_right_remote
+                or cfg_right_remote
+                or _clean_opt_str(eff_cfg.get("gripper_right_remote"))
+            )
+            if cfg_right is not None:
+                right_remote = "none" if cfg_right.lower() == "none" else cfg_right
+        has_left = bool(remote and remote != "none")
+        has_right = bool(right_remote and right_remote != "none")
+        if driver == "gripper" and not has_left and not has_right:
             raise EffectorConfigError(
                 "启用夹爪（--gripper / effector.gripper）需要 --gripper-remote host:port "
                 "或配置 effector.gripper_remote"
@@ -240,6 +267,13 @@ def resolve_effector_selection(
     elif kind != "none":
         driver = _clean_opt_str(cli_driver) or prof_driver or cfg_driver or (kind if ":" in kind else None)
         remote = _clean_opt_str(cli_remote) or prof_remote or cfg_remote
+        explicit_right = _clean_opt_str(cli_right_remote)
+        if explicit_right is not None:
+            right_remote = "none" if explicit_right.lower() == "none" else explicit_right
+        elif is_dual:
+            cfg_right = prof_right_remote or cfg_right_remote
+            if cfg_right is not None:
+                right_remote = "none" if cfg_right.lower() == "none" else cfg_right
         if not driver:
             raise EffectorConfigError(
                 f"自定义末端执行器 {kind!r} 缺少驱动定义：请指定 --effector-driver "
@@ -305,6 +339,7 @@ def resolve_effector_selection(
         tcp_offset=tcp_offset,
         offset_source=offset_source,
         fallback_warning=fallback_warning,
+        right_remote=right_remote,
     )
 
 
@@ -409,15 +444,128 @@ class _JsonLineTcpDriver(EffectorDriver):
 
 
 class GripperTcpDriver(_JsonLineTcpDriver):
-    """Adapter for `litearm-vr-follow/gripper_server.py` TCP JSON-line server (:9003)."""
+    """Adapter for `litearm-vr-follow/gripper_server.py` TCP JSON-line server(s).
+
+    Single-arm mode connects to one endpoint (`:9003`) for whichever side is active.
+    Dual-arm mode can route left (`remote`, default `:9003`) and right (`right_remote`,
+    default `:9005`) to distinct `gripper_server.py` endpoints; `"none"` disables a side.
+    """
 
     _LOG_TAG = "[夹爪][末端节点]"
 
+    def __init__(
+        self,
+        remote: str | None = None,
+        *,
+        right_remote: str | None = None,
+        remotes: Mapping[str, str | None] | None = None,
+        connect_timeout: float = 1.0,
+        backoff_s: float = 2.0,
+    ) -> None:
+        self._side_drivers: dict[str, _JsonLineTcpDriver] = {}
+        self._explicit_sides = False
+        self._has_primary = False
+
+        if remotes is None and right_remote is None:
+            cleaned = _clean_opt_str(remote)
+            if not cleaned or cleaned.lower() == "none":
+                raise EffectorConfigError("夹爪驱动需要有效的远端地址 host:port")
+            super().__init__(
+                cleaned,
+                connect_timeout=connect_timeout,
+                backoff_s=backoff_s,
+            )
+            self._has_primary = True
+            return
+
+        side_map: dict[str, str | None] = {}
+        if remotes is not None:
+            for side_key, target in remotes.items():
+                norm_side = str(side_key).strip().lower()
+                if norm_side:
+                    side_map[norm_side] = _clean_opt_str(target)
+        else:
+            side_map["left"] = _clean_opt_str(remote)
+            side_map["right"] = _clean_opt_str(right_remote)
+
+        resolved: dict[str, tuple[str, tuple[str, int]]] = {}
+        for side_key, target in side_map.items():
+            if not target or target.lower() == "none":
+                continue
+            resolved[side_key] = (target, _parse_addr(target))
+
+        if not resolved:
+            raise EffectorConfigError("夹爪驱动至少需要配置一个有效的远端地址 host:port")
+
+        self._explicit_sides = True
+        primary_side = "left" if "left" in resolved else next(iter(resolved))
+        primary_target, primary_addr = resolved[primary_side]
+        super().__init__(
+            primary_target,
+            connect_timeout=connect_timeout,
+            backoff_s=backoff_s,
+        )
+        self._has_primary = True
+
+        by_addr: dict[tuple[str, int], _JsonLineTcpDriver] = {primary_addr: self}
+        for side_key, (target, addr) in resolved.items():
+            drv = by_addr.get(addr)
+            if drv is None:
+                drv = _JsonLineTcpDriver(
+                    target,
+                    connect_timeout=connect_timeout,
+                    backoff_s=backoff_s,
+                )
+                drv._LOG_TAG = f"{self._LOG_TAG}[{side_key}]"
+                by_addr[addr] = drv
+            self._side_drivers[side_key] = drv
+
+    def _driver_for(self, side: str) -> _JsonLineTcpDriver | None:
+        if not self._explicit_sides:
+            return self if self._has_primary else None
+        return self._side_drivers.get(str(side).strip().lower())
+
     def close(self, side: str) -> None:
-        self._send_payload({"cmd": "close"})
+        drv = self._driver_for(side)
+        if drv is not None:
+            drv._send_payload({"cmd": "close"})
 
     def open(self, side: str) -> None:
-        self._send_payload({"cmd": "open"})
+        drv = self._driver_for(side)
+        if drv is not None:
+            drv._send_payload({"cmd": "open"})
+
+    def check_health(self) -> tuple[bool, str]:
+        if not self._explicit_sides:
+            return super().check_health()
+        unique_drivers: dict[int, tuple[list[str], _JsonLineTcpDriver]] = {}
+        for side_key, drv in self._side_drivers.items():
+            entry = unique_drivers.get(id(drv))
+            if entry is None:
+                unique_drivers[id(drv)] = ([side_key], drv)
+            else:
+                entry[0].append(side_key)
+        all_ok = True
+        details: list[str] = []
+        for sides, drv in unique_drivers.values():
+            ok, detail = (
+                super().check_health() if drv is self else drv.check_health()
+            )
+            if not ok:
+                all_ok = False
+            details.append(f"{'/'.join(sides)}={detail}")
+        return (all_ok, "；".join(details))
+
+    def shutdown(self) -> None:
+        seen: set[int] = set()
+        if self._has_primary:
+            seen.add(id(self))
+            super().shutdown()
+        for drv in self._side_drivers.values():
+            if id(drv) in seen:
+                continue
+            seen.add(id(drv))
+            drv.shutdown()
 
 
 class HandTcpDriver(_JsonLineTcpDriver):
@@ -507,10 +655,20 @@ def _instantiate_driver(
     factory: Callable[..., EffectorDriver],
     *,
     remote: str | None = None,
+    right_remote: str | None = None,
+    remotes: Mapping[str, str | None] | None = None,
     config: Mapping[str, Any] | None = None,
     kind: str | None = None,
 ) -> EffectorDriver:
-    candidates = {"remote": remote, "config": dict(config or {}), "kind": kind}
+    candidates: dict[str, Any] = {
+        "remote": remote,
+        "config": dict(config or {}),
+        "kind": kind,
+    }
+    if right_remote is not None:
+        candidates["right_remote"] = right_remote
+    if remotes is not None:
+        candidates["remotes"] = dict(remotes)
     try:
         sig = inspect.signature(factory)
     except (TypeError, ValueError):
@@ -536,6 +694,8 @@ def load_driver(
     driver_spec: str,
     *,
     remote: str | None = None,
+    right_remote: str | None = None,
+    remotes: Mapping[str, str | None] | None = None,
     config: Mapping[str, Any] | None = None,
     kind: str | None = None,
 ) -> EffectorDriver:
@@ -544,7 +704,14 @@ def load_driver(
     factory = _DRIVER_REGISTRY.get(spec)
     if factory is None:
         factory = _import_driver_class(spec)
-    return _instantiate_driver(factory, remote=remote, config=config, kind=kind)
+    return _instantiate_driver(
+        factory,
+        remote=remote,
+        right_remote=right_remote,
+        remotes=remotes,
+        config=config,
+        kind=kind,
+    )
 
 
 def active_sides_from_config(
@@ -737,9 +904,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--effector-driver", default=None, metavar="DRIVER",
                     help="驱动名或插件：gripper | hand | command | module_or_path.py:ClassName")
     ap.add_argument("--effector-remote", default=None, metavar="TARGET",
-                    help="远端服务 host:port 或 command 模板")
+                    help="远端服务 host:port 或 command 模板（双臂时为左臂）")
+    ap.add_argument("--effector-right-remote", default=None, metavar="TARGET",
+                    help="双臂右臂远端服务 host:port（传 none 表示右臂无末端设备）")
     ap.add_argument("--gripper", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument("--gripper-remote", default=None, metavar="HOST:PORT")
+    ap.add_argument("--gripper-right-remote", default=None, metavar="HOST:PORT")
     ap.add_argument("--hand", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument("--hand-remote", default=None, metavar="HOST:PORT")
     ap.add_argument("--trigger-threshold", type=float, default=None)
@@ -759,16 +929,6 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        selection = resolve_effector_selection(
-            cfg,
-            cli_effector=args.effector,
-            cli_gripper=args.gripper,
-            cli_hand=args.hand,
-            cli_driver=args.effector_driver,
-            cli_remote=args.effector_remote,
-            cli_gripper_remote=args.gripper_remote,
-            cli_hand_remote=args.hand_remote,
-        )
         dual = bool(get(cfg, "robot.dual", False)) if args.dual is None else bool(args.dual)
         upright = bool(get(cfg, "robot.upright", False)) if args.upright is None else bool(args.upright)
         side = bool(get(cfg, "robot.side", True)) if args.side is None else bool(args.side)
@@ -782,6 +942,19 @@ def main(argv: list[str] | None = None) -> int:
         sides = active_sides_from_config(
             dual=dual, upright=upright, side=side, sides_override=args.sides
         )
+        selection = resolve_effector_selection(
+            cfg,
+            cli_effector=args.effector,
+            cli_gripper=args.gripper,
+            cli_hand=args.hand,
+            cli_driver=args.effector_driver,
+            cli_remote=args.effector_remote,
+            cli_right_remote=args.effector_right_remote,
+            cli_gripper_remote=args.gripper_remote,
+            cli_gripper_right_remote=args.gripper_right_remote,
+            cli_hand_remote=args.hand_remote,
+            dual=dual,
+        )
     except EffectorConfigError as exc:
         print(f"[末端节点][错误] {exc}", flush=True)
         return 2
@@ -794,6 +967,7 @@ def main(argv: list[str] | None = None) -> int:
         driver = load_driver(
             selection.driver,
             remote=selection.remote,
+            right_remote=selection.right_remote,
             config=cfg.get("effector") if isinstance(cfg.get("effector"), dict) else {},
             kind=selection.kind,
         )
@@ -801,9 +975,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[末端节点][错误] {exc}", flush=True)
         return 2
 
+    remote_desc = selection.remote or "-"
+    if selection.right_remote:
+        remote_desc = f"left={remote_desc}, right={selection.right_remote}"
     print(
         f"[末端节点] 启用设备={selection.kind} 驱动={selection.driver} "
-        f"远端={selection.remote or '-'} 监听手侧={','.join(sides)}",
+        f"远端={remote_desc} 监听手侧={','.join(sides)}",
         flush=True,
     )
     ok, detail = driver.check_health()

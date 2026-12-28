@@ -308,6 +308,8 @@ def test_launcher_argv_accepted_by_server(launcher):
           "--control-frame", "base_link", "--base-link-signs", "1", "-1", "1",
           "--probe", "/tmp/x.jsonl"], True, False),
         (["--gripper", "--gripper-remote", "10.0.0.5:9003", "--no-hand"], False, True),
+        (["--dual", "--gripper", "--gripper-remote", "10.0.0.5:9003",
+          "--gripper-right-remote", "10.0.0.5:9005", "--no-hand"], False, True),
         (["--effector", "my_tool", "--effector-driver", "command",
           "--effector-remote", "echo {cmd} {side}", "--no-spawn-effector"], False, False),
         (["--no-effector", "--no-hand", "--no-gripper"], False, False),
@@ -350,6 +352,14 @@ def test_launcher_argv_accepted_by_server(launcher):
             assert parsed.hand_remote == args.hand_remote
         if expect_gripper:
             assert parsed.gripper_remote == args.gripper_remote
+            eff_argv = launcher.build_effector_argv(args)
+            if args.dual:
+                assert parsed.gripper_right_remote == args.gripper_right_remote
+                assert "--effector-right-remote" in eff_argv
+                assert eff_argv[eff_argv.index("--effector-right-remote") + 1] == args.gripper_right_remote
+            else:
+                assert "--gripper-right-remote" not in forwarded
+                assert "--effector-right-remote" not in eff_argv
 
     # 命令行给出的 home pose 必须真的覆盖进 SimConfig（不是只被 argparse 接住），
     # 没给的那一个不能被命令行默认值覆盖
@@ -408,9 +418,11 @@ def test_vr_source_config():
     # 话题：必须是桥约定里的那条（arm_id 段跟着配置走）
     assert frame_topic(get(cfg, "vr.arm_id")) == "litearm/v4/armA/vr_frame"
     assert teleop_rpc_topic(get(cfg, "vr.arm_id")) == "litearm/v4/armA/vr_teleop_rpc"
-    # 双臂默认真机端口不能指向同一台 follow_server（Issue #75）
+    # 双臂默认真机端口不能指向同一台 follow_server（Issue #75）与同一台 gripper_server（Issue #77）
     assert get(cfg, "real.left_addr") == "127.0.0.1:9001"
     assert get(cfg, "real.right_addr") == "127.0.0.1:9002"
+    assert get(cfg, "effector.gripper_remote") == "127.0.0.1:9003"
+    assert get(cfg, "effector.gripper_right_remote") == "127.0.0.1:9005"
     print("[12] vr.*：source/arm_id/zenoh_mode/zenoh_connect 出厂值 == 代码常量，"
           "listen 出厂为空；话题 = %s" % frame_topic(get(cfg, "vr.arm_id")))
 

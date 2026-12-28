@@ -146,7 +146,7 @@ SETTINGS: tuple[Setting, ...] = (
     Setting(
         "machine.gripper", "bool", "teleop_gripper", ("TELEOP_GRIPPER",),
         APPLY_RESTART,
-        doc="夹爪开关（本机端点由桥托管 gripper_server，远端端点外部运行；CAN 口在臂映射卡里改）",
+        doc="夹爪开关（本机端点由桥托管 gripper_server，双臂模式按臂分别托管；远端端点外部运行；CAN 口可在配置或臂映射卡里改）",
     ),
     Setting(
         "effector.gripper_tcp_offset", "text", "gripper_tcp_offset",
@@ -154,6 +154,28 @@ SETTINGS: tuple[Setting, ...] = (
         APPLY_LIVE,
         doc="夹爪法兰系 TCP 偏置 [x, y, z]（米，JSON 数组或逗号/空格分隔，如 [0, 0, 0.1627]）；"
             "留空 = 回退 TELEOP_TCP_OFFSET / teleop.yaml；松开 grip 时保存立即生效",
+    ),
+    Setting(
+        "effector.gripper_can", "text", "gripper_can", ("GRIPPER_CAN",),
+        APPLY_RESTART,
+        doc="夹爪 CAN 接口（单臂或双臂左臂，默认 can0；写 none 表示该臂无夹爪）。臂映射卡确认过的口**优先于**这里",
+    ),
+    Setting(
+        "effector.gripper_right_can", "text", "gripper_right_can", ("GRIPPER_RIGHT_CAN",),
+        APPLY_RESTART,
+        doc="双臂右臂夹爪 CAN 接口（dual 构型使用，默认 can1；写 none 表示右臂无夹爪）。臂映射卡确认过的口**优先于**这里",
+    ),
+    Setting(
+        "effector.gripper_remote", "text", "gripper_endpoint",
+        ("TELEOP_GRIPPER_REMOTE", "EFFECTOR_REMOTE"),
+        APPLY_RESTART,
+        doc="夹爪服务地址（单臂或双臂左臂，host:port，默认 127.0.0.1:9003）；本机端点由桥自动托管",
+    ),
+    Setting(
+        "effector.gripper_right_remote", "text", "gripper_right_endpoint",
+        ("TELEOP_GRIPPER_RIGHT_REMOTE", "EFFECTOR_RIGHT_REMOTE"),
+        APPLY_RESTART,
+        doc="双臂右臂夹爪服务地址（dual 构型使用，默认 127.0.0.1:9005；写 none 表示右臂无夹爪）；本机端点由桥自动托管",
     ),
     Setting(
         "teleop.q_home", "text", "teleop_q_home", ("TELEOP_Q_HOME",),
@@ -520,6 +542,10 @@ def apply_overrides_to_env(
             # `TELEOP_UPRIGHT` 是同一个意思的另一种写法，且判据里压过 TELEOP_SIDE。
             # 页面上动了 `side` 就以它为准，否则"改了却没变"。
             out["TELEOP_UPRIGHT"] = "0"
+        elif spec.path == "effector.gripper_remote":
+            out.pop("EFFECTOR_REMOTE", None)
+        elif spec.path == "effector.gripper_right_remote":
+            out.pop("EFFECTOR_RIGHT_REMOTE", None)
     return out
 
 

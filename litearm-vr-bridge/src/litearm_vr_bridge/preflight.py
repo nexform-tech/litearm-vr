@@ -334,6 +334,79 @@ def _check_effector_config(cfg: Config, world: Probes) -> Check:
     kind = getattr(cfg, "effector_kind", "none") or "none"
     if kind == "none":
         return Check("effector", INFO, "未启用末端执行器（裸臂模式）")
+
+    if kind == "gripper" and getattr(cfg, "is_dual", False):
+        arms = cfg.resolved_arms()
+        seen_cans: dict[str, str] = {}
+        seen_eps: dict[tuple[str, int], str] = {}
+        dup_cans: list[str] = []
+        dup_eps: list[str] = []
+        bad_eps: list[str] = []
+        parts: list[str] = []
+        active_count = 0
+        listening_count = 0
+        has_unmanaged_down = False
+        for arm in arms:
+            if arm.gripper_can:
+                prev_can = seen_cans.get(arm.gripper_can)
+                if prev_can is not None:
+                    dup_cans.append(f"{prev_can} 与 {arm.arm_id} 共用了 CAN {arm.gripper_can}")
+                else:
+                    seen_cans[arm.gripper_can] = arm.arm_id
+            ep = arm.gripper_endpoint
+            if not ep or ep.lower() == "none":
+                parts.append(f"{arm.arm_id} 未启用夹爪")
+                continue
+            active_count += 1
+            default_port = 9005 if arm.side == "right" else 9003
+            try:
+                host, port = parse_endpoint(ep, default_port)
+            except ValueError:
+                bad_eps.append(f"{arm.arm_id}({ep})")
+                parts.append(f"{arm.arm_id} 地址异常：{ep}")
+                continue
+            norm_host = "127.0.0.1" if (host or "").strip().lower() in (
+                "", "localhost", "0.0.0.0", "::", "[::]", "*"
+            ) else host.strip().lower()
+            ep_key = (norm_host, port)
+            prev_ep = seen_eps.get(ep_key)
+            if prev_ep is not None:
+                dup_eps.append(f"{prev_ep} 与 {arm.arm_id} 共用了 {host}:{port}")
+            else:
+                seen_eps[ep_key] = arm.arm_id
+            proc_name = arm.gripper_process_name or f"gripper_server_{arm.arm_id}"
+            if world.connect_ok(host, port):
+                listening_count += 1
+                parts.append(f"{arm.arm_id}({host}:{port}) 在监听")
+            elif proc_name in cfg.processes:
+                parts.append(
+                    f"{arm.arm_id}({host}:{port}) 暂未监听（已托管 {proc_name}，teleop.start 时拉起）"
+                )
+            else:
+                has_unmanaged_down = True
+                parts.append(f"{arm.arm_id}({host}:{port}) 暂未监听（外部运行）")
+        if dup_cans or dup_eps:
+            problems = dup_cans + dup_eps
+            return Check(
+                "effector",
+                FAIL,
+                "双臂夹爪配置冲突：" + "；".join(problems),
+                "双臂夹爪须使用不同 CAN 口和端口：分别设置 GRIPPER_CAN / GRIPPER_RIGHT_CAN "
+                "与 TELEOP_GRIPPER_REMOTE / TELEOP_GRIPPER_RIGHT_REMOTE（或 arms.set）",
+            )
+        if bad_eps:
+            return Check(
+                "effector", WARN, "双臂夹爪远端地址格式异常：" + "、".join(bad_eps)
+            )
+        detail = "双臂夹爪：" + "；".join(parts)
+        if active_count > 0 and listening_count == active_count:
+            return Check("effector", OK, detail)
+        hint = (
+            "需要驱动未托管的夹爪硬件时请启动 litearm-vr-follow/run_gripper_server.sh"
+            if has_unmanaged_down else None
+        )
+        return Check("effector", INFO, detail, hint)
+
     remote = getattr(cfg, "effector_remote", "") or ""
     if kind in ("gripper", "hand") and remote:
         try:
@@ -1020,6 +1093,8 @@ def _declared_flags(source: str) -> dict[str, list[str]]:
     for flag, rest in _DECL_RE.findall(source):
         match = _CHOICES_RE.search(rest)
         declared[flag] = _QUOTED_RE.findall(match.group(1)) if match else []
+        if "BooleanOptionalAction" in rest and not flag.startswith("--no-"):
+            declared[f"--no-{flag[2:]}"] = []
     return declared
 
 
