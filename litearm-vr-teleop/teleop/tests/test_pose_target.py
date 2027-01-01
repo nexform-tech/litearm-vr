@@ -8,7 +8,8 @@ from litearm_teleop.pose_target import AnchoredPoseTarget
 
 
 class PoseTargetTests(unittest.TestCase):
-    def make(self, alpha=1., deadband=True, frame="tool", mapping=None, signs=None):
+    def make(self, alpha=1., deadband=True, frame="tool", mapping=None, signs=None,
+             base_orientation=None):
         tuning = SimpleNamespace(smooth_alpha=alpha, deadband_t_in=.0002,
                                  deadband_t_out=.001, deadband_r_in=.002,
                                  deadband_r_out=.01)
@@ -16,7 +17,8 @@ class PoseTargetTests(unittest.TestCase):
             tuning.deadband_t_in = tuning.deadband_t_out = 0.
             tuning.deadband_r_in = tuning.deadband_r_out = 0.
         obj = AnchoredPoseTarget(tuning, np.eye(3) if mapping is None else mapping,
-                                 np.eye(3), np.ones(3) if signs is None else signs, frame)
+                                 np.eye(3), np.ones(3) if signs is None else signs, frame,
+                                 base_orientation=base_orientation)
         obj.start(np.zeros(3), [0, 0, 0, 1], np.zeros(3), np.eye(3), 0.)
         return obj
 
@@ -105,6 +107,30 @@ class PoseTargetTests(unittest.TestCase):
                         else c @ h @ h0.T @ c.T @ tcp0)
             np.testing.assert_allclose(rot, expected, atol=1e-12)
             np.testing.assert_allclose(p, [.1, .2, .3] + basis.T @ np.array([.1, 0, 0]))
+
+    def test_base_frame_translation_and_base_link_rotation(self):
+        base_R = R.from_euler("x", -90., degrees=True).as_matrix()
+        translation = R.from_euler("xyz", [.2, .7, -.8]).as_matrix()
+        signs = np.array([1., -1., -1.])
+        h = R.from_euler("xyz", [.5, .2, -.4]).as_matrix()
+        tcp0 = R.from_euler("xyz", [-.4, .3, .6]).as_matrix()
+        for frame in ("tool", "base_link"):
+            obj = self.make(deadband=False, frame=frame, mapping=translation,
+                            signs=signs, base_orientation=base_R)
+            obj.start([.2, .1, -.1], [0, 0, 0, 1], [.1, .2, .3], tcp0, 0.)
+            obj.update([.3, .1, -.1], R.from_matrix(h).as_quat(), 1.)
+            p, rot = obj.target(1.)
+            # translation_remap is in the base_link frame; the base_link's world
+            # orientation R_base converts the delta into the world-frame target.
+            np.testing.assert_allclose(
+                p, [.1, .2, .3] + base_R @ translation.T @ np.array([.1, 0, 0]),
+                atol=1e-12)
+            c = np.diag(signs) @ (np.eye(3) if frame == "tool" else translation.T)
+            expected = (tcp0 @ c @ h @ c.T if frame == "tool"
+                        else base_R @ c @ h @ c.T @ base_R.T @ tcp0)
+            np.testing.assert_allclose(rot, expected, atol=1e-12)
+        with self.assertRaises(ValueError):
+            self.make(base_orientation=np.diag([1., 1., -1.]))
 
     def test_invalid_input_rejected_without_corrupting_anchor(self):
         obj = self.make()

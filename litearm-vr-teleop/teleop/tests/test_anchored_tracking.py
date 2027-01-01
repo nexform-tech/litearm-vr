@@ -41,6 +41,12 @@ class AnchoredTrackingTests(unittest.TestCase):
         return sim, next(iter(sim.arms().values()))
 
     @staticmethod
+    def hand_delta(arm, world_delta):
+        """World-frame displacement -> hand delta under the base_link translation remap."""
+        return (arm._target.translation.T
+                @ arm._target.base_orientation.T @ world_delta)
+
+    @staticmethod
     def tcp(arm):
         p, q = arm._eef_pose()
         rot = R.from_quat(q).as_matrix()
@@ -291,7 +297,8 @@ class AnchoredTrackingTests(unittest.TestCase):
         np.testing.assert_array_equal(arm._target.raw_target()[1], initial_R)
         arm.update_pose([.21, 0, 0], hand_q, 2*DT)
         self.assertTrue(arm._active)
-        expected = initial_p + arm._target.translation @ np.array([.21, 0, 0])
+        expected = initial_p + (arm._target.base_orientation
+                               @ arm._target.translation @ np.array([.21, 0, 0]))
         np.testing.assert_allclose(arm._target.raw_target()[0], expected, atol=1e-12)
         self.assertGreater(R.from_matrix(arm._target.raw_target()[1] @ initial_R.T).magnitude(), .9)
         np.testing.assert_array_equal(arm._target.hand_p0, [0, 0, 0])
@@ -580,7 +587,7 @@ class AnchoredTrackingTests(unittest.TestCase):
             for s in range(1, push_steps + hold_steps + 1):
                 frac = min(1., s / push_steps)
                 rot_q = R.from_rotvec([-0.35 * frac, 0., 0.]).as_quat()
-                hand_d = arm._target.translation.T @ (u_out * (.26 * frac))
+                hand_d = self.hand_delta(arm, u_out * (.26 * frac))
                 arm.update_pose(hand_d, rot_q, s * DT)
                 arm.tick(s * DT)
                 v = arm._command_velocity.copy()
@@ -594,7 +601,7 @@ class AnchoredTrackingTests(unittest.TestCase):
                 s = push_steps + hold_steps + k
                 frac = max(0., 1. - k / pull_steps)
                 rot_q = R.from_rotvec([-0.35 * frac, 0., 0.]).as_quat()
-                hand_d = arm._target.translation.T @ (u_out * (.26 * frac))
+                hand_d = self.hand_delta(arm, u_out * (.26 * frac))
                 arm.update_pose(hand_d, rot_q, s * DT)
                 arm.tick(s * DT)
                 v = arm._command_velocity.copy()
@@ -658,7 +665,7 @@ class AnchoredTrackingTests(unittest.TestCase):
                         f = max(0., 1. - (s - 120) / 60.)
                     else:
                         f = 0.
-                    hand_d = arm._target.translation.T @ (u_out * (.45 * f))
+                    hand_d = self.hand_delta(arm, u_out * (.45 * f))
                     arm.update_pose(hand_d, IDENTITY_QUAT, t)
                     arm.tick(t)
                     cur_tcp, _ = self.tcp(arm)
@@ -704,7 +711,7 @@ class AnchoredTrackingTests(unittest.TestCase):
                 q_hist = []
                 for step in range(1, 55):
                     t = step * DT
-                    hand_d = arm._target.translation.T @ (u_in * min(.15, .30 * t))
+                    hand_d = self.hand_delta(arm, u_in * min(.15, .30 * t))
                     arm.update_pose(hand_d, IDENTITY_QUAT, t)
                     arm.tick(t)
                     q_hist.append(np.rad2deg(arm._command_q.copy()))
@@ -751,7 +758,7 @@ class AnchoredTrackingTests(unittest.TestCase):
         u_tan = np.cross(u_ext, [1., 0., 0.])
         u_tan /= np.linalg.norm(u_tan)
         for step in range(45, 75):
-            hand_d = arm._target.translation.T @ (u_tan * (.02 * ((step - 44) / 30.)))
+            hand_d = self.hand_delta(arm, u_tan * (.02 * ((step - 44) / 30.)))
             arm.update_pose(hand_d, rot_q, step * DT)
             arm.tick(step * DT)
             self.assertFalse(arm._j4_escape_active)
@@ -811,7 +818,7 @@ class AnchoredTrackingTests(unittest.TestCase):
             t = step * DT
             # Fast lateral sweep that drives J1 well past hi[0] while other joints also move.
             frac = min(1.0, step / 15.0)
-            hand_d = arm._target.translation.T @ np.array([-0.45 * frac, 0.10 * frac, 0.0])
+            hand_d = self.hand_delta(arm, np.array([-0.45 * frac, 0.10 * frac, 0.0]))
             arm.update_pose(hand_d, IDENTITY_QUAT, t)
             arm.tick(t)
             v = arm._command_velocity.copy()
@@ -834,7 +841,7 @@ class AnchoredTrackingTests(unittest.TestCase):
         for k in range(1, 61):
             t = (90 + k) * DT
             frac = max(0.0, 1.0 - k / 15.0)
-            hand_d = arm._target.translation.T @ np.array([-0.45 * frac, 0.10 * frac, 0.0])
+            hand_d = self.hand_delta(arm, np.array([-0.45 * frac, 0.10 * frac, 0.0]))
             arm.update_pose(hand_d, IDENTITY_QUAT, t)
             arm.tick(t)
             v = arm._command_velocity.copy()

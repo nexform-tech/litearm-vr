@@ -139,9 +139,11 @@ CTRL_AXIS_REMAP = np.array(
 #   本文件早先写成「+x 右、+y 上、**+z 前**」—— 那是**左手系**三元组，注释是错的
 #   （2026-10-14 用探针从 9777 帧真实数据反解，矩阵数值与实测**逐元素一致**，
 #    所以错的是注释里的推理前提，不是这段代码。**重标定时别照旧注释推。**）
-# 语义 rel_t = translation_remap.T @ 手柄delta，即「列=机器人轴、行=手柄轴」。
-# 实测（按右手系读）：手柄右移(+x)→机器人 +x；手柄上移(+y)→机器人 +z；
-#   手柄后移(+z)→机器人 −y，等价地 **手柄前推(−z)→机器人 +y**。
+# 语义 rel_t = translation_remap.T @ 手柄delta，即「列=机器人 base_link 轴、行=手柄轴」。
+# 结果是**机械臂基座系（base_link）**位移，由 `_base_link_orientation` 左乘该臂
+# base_link 的世界姿态后转到世界系施加（tcp_p0 与 IK 目标都在世界系）。
+# 单臂/双臂正装左臂的 base_link 与世界系重合（mount rpy=0 0 0），故下面数值按
+# 右手系读即：手柄右移(+x)→基座 +x；上移(+y)→基座 +z；前推(−z)→基座 +y。
 CTRL_TRANSLATION_REMAP = np.array(
     [[1.0, 0.0, 0.0],
      [0.0, 0.0, 1.0],
@@ -163,9 +165,9 @@ BASE_LINK_ROTATION_SIGNS = np.array([-1.0, -1.0, 1.0])
 #       语义「手柄绕哪轴 → 末端绕末端自己哪轴」，工具逐轴复制手的轴。
 #       ⚠ 只在工具系与手柄系处于**标定那一个特定关系**时才与 base_link 等价；
 #         任何其它腕部 roll 都会把响应整体旋转该差值。
-#   "base_link" = 增量搬到机器人基座系再施加 → 工具绕**世界轴**转，与臂姿态、
-#       与手柄怎么拿都无关。**也让旋转这一半与平移那一半同在基座系**（平移本来就是
-#       世界方向），消掉"两半不同源"的问题。
+#   "base_link" = 增量搬到机器人基座系再施加 → 工具绕**基座轴**转（经 base_link
+#       姿态转成世界轴），与臂姿态、与手柄怎么拿都无关。平移矩阵也以基座系为参考，
+#       消掉"两半不同源"的问题。
 CONTROL_FRAME = "tool"
 # 位姿目标平滑 = **连续时间二阶临界阻尼低通（ζ=1，零超调）**，三个后端共用同一个。
 # α 定义与 60Hz 一阶等效群延迟 τ = 1/(-60·ln(1-α)) 对齐：出厂 α=0.35（τ≈38.7ms，约 2.3 拍）
@@ -183,25 +185,28 @@ SMOOTH_ALPHA = 0.35
 # `CTRL_AXIS_REMAP` 的 J5=0 旋转补偿影响。
 #
 # 双臂侧装几何（实测 home）：两臂末端均朝世界 +x 水平伸出、+z 朝上。
-# 平移语义 rel_t = translation_remap.T @ 手柄delta，即「列=机器人轴、行=手柄轴」。
+# 平移语义 rel_t = translation_remap.T @ 手柄delta，即「列=机器人 base_link 轴、
+# 行=手柄轴」；结果是基座系位移，再由 `_base_link_orientation` 转世界系。
 # ⚠ 同样按**右手系**读（前方 = −z，见上面 CTRL_TRANSLATION_REMAP 的 W3C 原文）。
-#   手柄右移(+x) → 世界 ∓y；手柄上移(+y) → 世界 +z；手柄后移(+z) → 世界 −x
-#   （等价地 **手柄前推 −z → 世界 +x**，与"两臂朝 +x 水平伸出"的几何一致）。
-# 镜像协作：左右臂仅在「左右」分量镜像（右臂 y 符号与左臂相反），前后/上下相同。
+# 两臂的 base_link 被 mount 关节转过，故基系矩阵左右不同：
+#   左臂 mount rpy="-1.5708 0 0"：base X=世界 +x、base Y=世界 −z、base Z=世界 +y
+#   右臂 mount rpy="-1.5708 0 3.1416"：base X=世界 −x、base Y=世界 −z、base Z=世界 −y
+# 换回世界系后的实测语义不变：手柄右移(+x)→世界 −y；上移(+y)→世界 +z；
+#   前推(−z)→世界 +x（与"两臂朝 +x 水平伸出"的几何一致）。
 DUAL_AXIS_REMAP = np.array(
     [[1.0, 0.0, 0.0],
      [0.0, 1.0, 0.0],
      [0.0, 0.0, 1.0]]
 )
 DUAL_TRANSLATION_REMAP_LEFT = np.array(
-    [[0.0, -1.0, 0.0],
-     [0.0, 0.0, 1.0],
+    [[0.0, 0.0, -1.0],
+     [0.0, -1.0, 0.0],
      [-1.0, 0.0, 0.0]]
 )
 DUAL_TRANSLATION_REMAP_RIGHT = np.array(
-    [[0.0, -1.0, 0.0],
-     [0.0, 0.0, 1.0],
-     [-1.0, 0.0, 0.0]]
+    [[0.0, 0.0, 1.0],
+     [0.0, -1.0, 0.0],
+     [1.0, 0.0, 0.0]]
 )
 
 SIDE_CONFIG = {
@@ -221,6 +226,14 @@ SIDE_CONFIG = {
 # 双臂正装（两只独立竖直臂，无立柱）轴映射：home 与映射都**复用单臂正装基准**（左臂），
 # 右臂 home 走 MIRROR_SIGNS 镜像。两臂几何与单臂正装同朝向（base 的 Z 竖直向上），
 # 故左右臂映射与单臂正装同值（不能复用 SIDE_CONFIG——那是水平侧装基准，朝向差 90°）。
+# 平移矩阵以 base_link 系为参考：左臂 mount rpy="0 0 0" 与单臂正装同值；右臂
+# mount rpy="0 0 3.1416"（base X=世界 −x、base Y=世界 −y、base Z=世界 +z），
+# 基系矩阵 = 世界系矩阵右乘 Rz(180°)，换回世界系后与左臂同向（见 yaml 注释）。
+UPRIGHT_TRANSLATION_REMAP_RIGHT = np.array(
+    [[-1.0, 0.0, 0.0],
+     [0.0, 0.0, 1.0],
+     [0.0, 1.0, 0.0]]
+)
 # ⚠ 右臂镜像映射尚未上真机标定：双臂侧装实测右臂需 rotation_signs=[-1,1,-1]
 #   （见 SIDE_CONFIG["right"]）。正装若真机手感不对，照 SIDE_CONFIG 的方式补一组符号。
 UPRIGHT_CONFIG = {
@@ -231,7 +244,7 @@ UPRIGHT_CONFIG = {
     },
     "right": {
         "axis_remap": CTRL_AXIS_REMAP.copy(),
-        "translation_remap": CTRL_TRANSLATION_REMAP.copy(),
+        "translation_remap": UPRIGHT_TRANSLATION_REMAP_RIGHT.copy(),
         "rotation_signs": ROTATION_AXIS_SIGNS.copy(),
     },
 }
@@ -681,6 +694,29 @@ def _load_urdf_with_mesh(cid, urdf_path, pkg_prefix, mesh_dir):
     return p.loadURDF(tmp_path, useFixedBase=True, physicsClientId=cid)
 
 
+def _base_link_orientation(cid, robot_id, prefix=""):
+    """本臂 `base_link` 在机器人世界系中的姿态（3×3 旋转矩阵）。
+
+    pybullet 里 `base_link` 可能是 body 根 link（单臂正装 litearm_description.urdf），
+    也可能是固定 mount 关节的子 link（侧装 / 双臂）。世界系 = 机器人根坐标系
+    （固定基座）。平移映射矩阵以这个 `base_link` 系为参考，施加到世界系前要左乘它。
+    """
+    target = prefix + "base_link"
+    body_name = p.getBodyInfo(robot_id, physicsClientId=cid)[0].decode()
+    if body_name == target:
+        quat = p.getBasePositionAndOrientation(robot_id, physicsClientId=cid)[1]
+    else:
+        for j in range(p.getNumJoints(robot_id, physicsClientId=cid)):
+            info = p.getJointInfo(robot_id, j, physicsClientId=cid)
+            if info[12].decode() == target:
+                quat = p.getLinkState(robot_id, j, computeForwardKinematics=True,
+                                      physicsClientId=cid)[5]
+                break
+        else:
+            raise RuntimeError("找不到 %s 的 %s" % (prefix or "单臂", target))
+    return R.from_quat(quat).as_matrix()
+
+
 class ArmVisualMarker:
     """PyBullet 3D visual markers for current TCP and Target TCP.
 
@@ -883,6 +919,9 @@ class Arm:
             if p.getJointInfo(self._robot, i, physicsClientId=self._cid)[12].decode()
             == prefix + ee_link_name
         )
+        # 本臂 base_link 的世界姿态：平移映射矩阵以基系为参考，施加前左乘它转到世界系。
+        self._base_orientation = _base_link_orientation(
+            self._cid, self._robot, prefix)
 
         # 双臂共用 robot_id：IK 输入/输出是 14 维（左 0..6 + 右 7..13），
         # 只含可动关节（fixed 关节被 pybullet 跳过）。
@@ -916,7 +955,8 @@ class Arm:
         # 所有后端共享固定锚点映射；求解器不再决定手柄控制语义。
         self._target = AnchoredPoseTarget(self._tuning, self._translation_remap,
                                          self._axis_remap, self._rot_signs,
-                                         self._control_frame)
+                                         self._control_frame,
+                                         base_orientation=self._base_orientation)
         self._pin = None
         if ik_backend == "pin":
             from .pin_ik import PinIKSolver

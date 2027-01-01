@@ -180,8 +180,10 @@ config/teleop.yaml ──► launch/run_teleop_webxr.py ──┬─► 自己�
     `tgt_R = tcp_R0 @ M @ rel_R @ M.T`，`M = diag(rotation_signs) @ axis_remap.T`）。
     正装取 `[[0,-1,0],[-1,0,0],[0,0,-1]]` + `[1,1,1]` 补偿 `J5=0.0`；侧装 `q_home` 原先即
     `J5=0.0`，独立保持 `DUAL_AXIS_REMAP = I_3` 与原符号不变。
-  - `translation_remap`：平移映射（实测反解定标：手柄右移→画面右 +x、
-    前推→画面深处 +y、上移→上 +z）
+  - `translation_remap`：平移映射，**以各臂 `base_link` 基座系为参考**（实测反解定标，
+    换回世界系后的语义：手柄右移→+x、前推→+y、上移→+z）；代码左乘该臂 `base_link`
+    的世界姿态 `R_base` 得到世界系位移。侧装/双臂正装右臂的 base_link 被 mount 转过，
+    基系矩阵各自不同（见 `teleop.yaml` 的 mapping 注释）
   - `rotation_signs`：逐轴旋转符号（rel_rotvec 分量 0/1/2 = 末端局部 X/Y/Z）：
     正装已将 `[1,-1,-1]` 并入 `CTRL_AXIS_REMAP`，此处为 `[1,1,1]`；侧装左/右臂保持
     `[1,-1,-1]` / `[-1,1,-1]`（俯仰 Y 与摆腕 Z 翻转或滚转 X/摆腕 Z 取反）。

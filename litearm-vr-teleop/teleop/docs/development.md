@@ -107,9 +107,9 @@ make test         # 全部
 | `robot.side` | 单臂侧装 = 单左臂（YAML 出厂 `true`：home/映射取双臂侧装左臂，真机走 `:9001`） |
 | `mapping.axis_remap` | 单臂/双臂正装手柄→机器人旋转映射（`Rz(-90°) @ diag(1,-1,-1)`，与 `sim.single_q_home` 的 `J5=0.0` 成对标定） |
 | `mapping.dual_axis_remap` | 水平侧装（`robot.side=true` 及 `dual=true, upright=false`）旋转映射（出厂恒等矩阵，不受正装 `J5=0.0` 补偿影响） |
-| `mapping.translation_remap` | 手柄→机器人平移映射（单臂正装基准） |
-| `mapping.dual_translation_remap_left` / `_right` | 双臂侧装平移映射（镜像协作，左右臂各自独立） |
-| `mapping.upright_translation_remap_left` / `_right` | 双臂正装平移映射（出厂＝单臂正装基准；右臂**尚未上真机标定**） |
+| `mapping.translation_remap` | 手柄→机器人 base_link 系平移映射（单臂正装基准；正装 base_link≡世界系） |
+| `mapping.dual_translation_remap_left` / `_right` | 双臂侧装平移映射，以各臂 base_link 系为参考（左右臂矩阵因 mount 姿态不同而不同） |
+| `mapping.upright_translation_remap_left` / `_right` | 双臂正装平移映射，以各臂 base_link 系为参考（右臂 mount yaw=π，矩阵与世界系右乘 Rz(180°)；右臂**尚未上真机标定**） |
 | `mapping.rotation_signs` | 正装逐轴旋转符号（出厂 `[1,1,1]`，原 `[1,-1,-1]` 已并入 `mapping.axis_remap`；侧装用 `mapping.dual_rotation_signs_left` / `_right`） |
 | `mapping.base_link_rotation_signs` | `control_frame=base_link` 专用的那组符号（**换坐标系必须换符号**） |
 | `tuning.smooth_alpha` | 自适应二阶临界阻尼低通在 60Hz 下的基础响应权重，取值 (0,1]（1.0=不平滑，出厂 0.35） |
